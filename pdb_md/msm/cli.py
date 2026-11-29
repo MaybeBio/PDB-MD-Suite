@@ -40,10 +40,11 @@ def stage_factories() -> Dict[str, StageFactory]:
     """Registry of stage constructors, keyed by stage key.
 
     Imports are deferred so ``pdb-md msm --help`` stays importable without the
-    optional MSM dependencies.  Later tasks add ``build``, ``validate``, ...
-    here without touching the planner.
+    optional MSM dependencies.  Later tasks add ``validate``, ... here without
+    touching the planner.
     """
 
+    from .stages.build import BuildStage
     from .stages.cluster import ClusterStage
     from .stages.featurize import FeaturizeStage
     from .stages.tica import TicaStage
@@ -52,6 +53,7 @@ def stage_factories() -> Dict[str, StageFactory]:
         "featurize": FeaturizeStage,
         "tica": TicaStage,
         "cluster": ClusterStage,
+        "build": BuildStage,
     }
 
 

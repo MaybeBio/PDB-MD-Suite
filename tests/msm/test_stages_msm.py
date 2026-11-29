@@ -5,14 +5,18 @@ stages through the same ``build_stages`` / ``execute`` path the CLI uses, so
 these tests exercise artifact names and shapes end to end.
 """
 
+import csv
+
 import numpy as np
 import pytest
 
 from pdb_md.msm.cli import stage_factories
 from pdb_md.msm.config import load_config
+from pdb_md.msm.errors import PreflightError
 from pdb_md.msm.io import TimeMeta
 
 TOY_DT_PS = 10.0
+TOY_LAG_NS = 0.01
 
 
 def test_featurize_tica_cluster_on_toy(toy_run):
@@ -225,3 +229,123 @@ def test_tica_stage_tolerates_backend_without_diagnostics(toy_run):
 
     eigenvalues = np.load(toy_run / "tica/eigenvalues.npy")
     assert eigenvalues.shape == (0,)
+
+
+# ---------------------------------------------------------------------------
+# build stage: connectivity trimming and implied-timescale curve
+# ---------------------------------------------------------------------------
+
+
+def _build_config(root, connectivity="largest", lag_ns=TOY_LAG_NS):
+    """Write a complete config next to an already-featurized toy run."""
+
+    path = root / "build_{}.yaml".format(connectivity)
+    path.write_text(
+        "schema_version: 1\n"
+        "run_name: build_toy\n"
+        "workdir: .\n"
+        "input:\n"
+        "  topology: top.pdb\n"
+        '  trajectories: ["traj_*.xtc"]\n'
+        "features:\n"
+        "  - name: distances\n"
+        "    kind: distances\n"
+        "    mode: explicit\n"
+        "    pairs: [[0, 1], [1, 2], [2, 3], [3, 4], [0, 4]]\n"
+        "decomposition:\n"
+        "  method: tica\n"
+        "  dim: 2\n"
+        "  lag_ns: {lag}\n"
+        "cluster:\n"
+        "  method: kcenters\n"
+        "  n_microstates: 4\n"
+        "msm:\n"
+        "  lag_ns: {lag}\n"
+        "  connectivity: {conn}\n"
+        "validate:\n"
+        "  lag_grid_ns: [0.01, 0.02, 0.03]\n".format(lag=lag_ns, conn=connectivity)
+    )
+    return load_config(path)
+
+
+def test_disconnected_states_are_trimmed_and_mapped():
+    pytest.importorskip("deeptime")
+    from pdb_md.msm.msmcore import trim_to_largest_connected
+
+    remapped, state_map = trim_to_largest_connected(
+        [np.array([0, 1, 0, 1, 2, 2, 2])], 3
+    )
+
+    assert state_map.tolist() == [0, 1]
+    assert len(remapped) == 1
+    assert np.array_equal(remapped[0], np.array([0, 1, 0, 1]))
+
+
+def test_fully_connected_states_keep_identity_map():
+    pytest.importorskip("deeptime")
+    from pdb_md.msm.msmcore import trim_to_largest_connected
+
+    dtraj = np.array([0, 1, 2, 1, 0, 2, 0])
+
+    remapped, state_map = trim_to_largest_connected([dtraj], 3)
+
+    assert state_map.tolist() == [0, 1, 2]
+    assert len(remapped) == 1
+    assert np.array_equal(remapped[0], dtraj)
+
+
+def test_build_writes_its_table(toy_run, msm_runner):
+    pytest.importorskip("mdtraj")
+    pytest.importorskip("yaml")
+    pytest.importorskip("deeptime")
+
+    cfg = _build_config(toy_run)
+    run = msm_runner(cfg, keys=("build",))
+
+    its_path = run / "msm/its.csv"
+    assert its_path.is_file()
+    with open(its_path, newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 3
+    assert {"lag_frames", "lag_ns", "timescale_ns_1"} <= set(rows[0])
+
+    timescales = [float(row["timescale_ns_1"]) for row in rows]
+    assert any(np.isfinite(value) for value in timescales)
+
+
+def test_build_trimmed_centers_match_state_map(toy_run, msm_runner):
+    pytest.importorskip("mdtraj")
+    pytest.importorskip("yaml")
+    pytest.importorskip("deeptime")
+
+    cfg = _build_config(toy_run)
+    run = msm_runner(cfg, keys=("build",))
+
+    state_map = np.load(run / "msm/state_map.npy")
+    centers = np.load(run / "cluster/centers.npy")
+    trimmed = np.load(run / "msm/centers.npy")
+
+    assert state_map.ndim == 1
+    assert np.all(np.diff(state_map) > 0)
+    assert np.array_equal(trimmed, centers[state_map])
+
+
+def test_build_connectivity_error_raises(toy_run, msm_runner):
+    pytest.importorskip("mdtraj")
+    pytest.importorskip("yaml")
+    pytest.importorskip("deeptime")
+
+    # Two mutually disconnected state pairs: {0,1} and {2,3}.
+    dtrajs = np.empty(2, dtype=object)
+    dtrajs[0] = np.array([0, 1, 0, 1], dtype=np.intp)
+    dtrajs[1] = np.array([2, 3, 2, 3], dtype=np.intp)
+    np.save(toy_run / "cluster/dtrajs.npy", dtrajs, allow_pickle=True)
+
+    cfg = _build_config(toy_run, connectivity="error")
+
+    with pytest.raises(PreflightError) as excinfo:
+        msm_runner(cfg, keys=("build",))
+
+    message = str(excinfo.value)
+    assert "dropped" in message.lower()
+    assert "2" in message and "3" in message
