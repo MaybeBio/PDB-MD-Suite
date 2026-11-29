@@ -10,6 +10,8 @@ from pdb_md.msm.io import (
     build_time_meta,
     check_topology_matches,
     iter_chunks,
+    load_first_frame,
+    load_topology,
     resolve_trajectories,
 )
 
@@ -249,6 +251,32 @@ def test_topology_mismatch_raises(toy_traj, top):
 # ---------------------------------------------------------------------------
 # iter_chunks
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# load_topology / load_first_frame
+# ---------------------------------------------------------------------------
+
+
+def test_load_topology_reads_pdb(toy_traj):
+    topology = load_topology(toy_traj.root / "top.pdb")
+    assert int(topology.n_atoms) == 5
+
+
+def test_load_topology_wraps_failure(tmp_path):
+    with pytest.raises(PreflightError, match="topology"):
+        load_topology(tmp_path / "missing.pdb")
+
+
+def test_load_first_frame_returns_one_frame(toy_traj, top):
+    frame = load_first_frame(toy_traj.paths, top)
+    assert int(frame.n_frames) == 1
+    assert int(frame.n_atoms) == 5
+
+
+def test_load_first_frame_without_paths_raises(top):
+    with pytest.raises(PreflightError, match="reference"):
+        load_first_frame([], top)
 
 
 def test_iter_chunks_uses_path_index_and_stride(toy_traj, top):

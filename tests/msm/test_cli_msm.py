@@ -3,8 +3,12 @@
 import subprocess
 import sys
 
+import pytest
+import typer
+
 from pdb_md.msm import cli as msm_cli
 from pdb_md.msm.config import load_config
+from pdb_md.msm.errors import ConfigError
 from pdb_md.msm.state import MsmState, sha256_text
 
 ENGINES = ("deeptime", "mdtraj", "matplotlib", "pyemma", "msmbuilder")
@@ -67,11 +71,11 @@ def test_run_dry_run_prints_plan_and_writes_nothing(tmp_path):
     assert not (tmp_path / "logs").exists()
 
 
-def test_run_without_registered_stages_errors(tmp_path):
+def test_run_without_registered_stages_errors(tmp_path, monkeypatch):
     config = _minimal_config(tmp_path)
-    r = _run("msm", "run", str(config))
-    assert r.returncode == 2
-    assert "no stages registered" in r.stderr
+    monkeypatch.setattr(msm_cli, "stage_factories", lambda: {})
+    with pytest.raises(ConfigError, match="no stages registered"):
+        msm_cli._run_pipeline(config, False, False, None, None, None, False)
 
 
 def test_status_without_state_says_no_run_state(tmp_path):
@@ -215,14 +219,16 @@ def test_stage_runs_exactly_one_stage(tmp_path, monkeypatch):
         "stage_factories",
         lambda: {"featurize": lambda cfg: a, "tica": lambda cfg: b},
     )
+    monkeypatch.setattr(msm_cli, "_build_backend", lambda cfg: None)
 
     msm_cli.stage_cmd("featurize", config)
     assert a.ran and not b.ran
     assert (tmp_path / "state.json").exists()
 
 
-def test_stage_without_registered_stages_errors(tmp_path):
+def test_stage_without_registered_stages_errors(tmp_path, monkeypatch):
     config = _minimal_config(tmp_path)
-    r = _run("msm", "stage", "featurize", str(config))
-    assert r.returncode == 2
-    assert "no stages registered" in r.stderr
+    monkeypatch.setattr(msm_cli, "stage_factories", lambda: {})
+    with pytest.raises(typer.Exit) as excinfo:
+        msm_cli.stage_cmd("featurize", config)
+    assert excinfo.value.exit_code == 2

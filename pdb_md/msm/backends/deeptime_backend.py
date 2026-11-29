@@ -122,10 +122,10 @@ class DeeptimeBackend:
 
     # -- dimensionality reduction -----------------------------------------
 
-    def tica(
+    def _fit_tica(
         self, features: List[np.ndarray], lag_frames: int, dim: int
-    ) -> np.ndarray:
-        """Fit tICA and return the concatenated ``(n_frames, dim)`` projection."""
+    ) -> Tuple[Any, List[np.ndarray]]:
+        """Validate the ragged feature input and fit one tICA model."""
 
         _require_deeptime()
         from deeptime.decomposition import TICA
@@ -156,12 +156,33 @@ class DeeptimeBackend:
 
         try:
             model = TICA(lagtime=lag_frames, dim=dim).fit(arrays)
+        except BackendError:
+            raise
+        except Exception as exc:
+            raise BackendError("deeptime tICA failed: {}".format(exc)) from exc
+        return model, arrays
+
+    def tica(
+        self, features: List[np.ndarray], lag_frames: int, dim: int
+    ) -> np.ndarray:
+        """Fit tICA and return the concatenated ``(n_frames, dim)`` projection."""
+
+        model, arrays = self._fit_tica(features, lag_frames, dim)
+        try:
             projected = [np.asarray(model.transform(array)) for array in arrays]
         except BackendError:
             raise
         except Exception as exc:
             raise BackendError("deeptime tICA failed: {}".format(exc)) from exc
         return np.concatenate(projected, axis=0)
+
+    def tica_diagnostics(
+        self, features: List[np.ndarray], lag_frames: int, dim: int
+    ) -> Dict[str, Any]:
+        """Return tICA singular values from the same input contract as ``tica``."""
+
+        model, _ = self._fit_tica(features, lag_frames, dim)
+        return {"singular_values": np.asarray(model.fetch_model().singular_values)}
 
     # -- clustering --------------------------------------------------------
 

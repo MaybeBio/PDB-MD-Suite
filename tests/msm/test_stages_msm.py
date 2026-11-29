@@ -1,0 +1,227 @@
+"""Integration tests for the ``featurize``, ``tica`` and ``cluster`` stages.
+
+The fixtures in :mod:`tests.msm.conftest` build a real ``msm.yaml`` and run the
+stages through the same ``build_stages`` / ``execute`` path the CLI uses, so
+these tests exercise artifact names and shapes end to end.
+"""
+
+import numpy as np
+import pytest
+
+from pdb_md.msm.cli import stage_factories
+from pdb_md.msm.config import load_config
+from pdb_md.msm.io import TimeMeta
+
+TOY_DT_PS = 10.0
+
+
+def test_featurize_tica_cluster_on_toy(toy_run):
+    run = toy_run
+    assert (run / "features/manifest.json").is_file()
+    assert (run / "features/time_meta.json").is_file()
+    assert (run / "features/distances.npy").is_file()
+    assert (run / "tica/meta.json").is_file()
+    assert (run / "cluster/meta.json").is_file()
+
+    features = np.load(run / "features/distances.npy")
+    assert features.ndim == 2
+    assert features.shape == (60, 5)
+
+    proj = np.load(run / "tica/projection.npy")
+    assert proj.ndim == 2 and proj.shape == (60, 2)
+
+    eigenvalues = np.load(run / "tica/eigenvalues.npy")
+    assert eigenvalues.ndim == 1
+
+    dtrajs = np.load(run / "cluster/dtrajs.npy", allow_pickle=True)
+    assert dtrajs.shape[0] == 2
+    assert dtrajs[0].dtype.kind == "i"
+    assert len(dtrajs[0]) == 30 and len(dtrajs[1]) == 30
+
+    centers = np.load(run / "cluster/centers.npy")
+    assert centers.shape == (4, 2)
+
+
+def test_stage_factories_registers_the_three_stages():
+    factories = stage_factories()
+    assert {"featurize", "tica", "cluster"} <= set(factories)
+
+
+# ---------------------------------------------------------------------------
+# Contacts: a fixed residue-pair column set is reused across trajectories
+# ---------------------------------------------------------------------------
+
+
+def _two_residue_topology(mdtraj):
+    topology = mdtraj.Topology()
+    chain = topology.add_chain()
+    for index, name in enumerate(("ALA", "GLY")):
+        residue = topology.add_residue(name, chain, resSeq=index + 1)
+        for atom in range(3):
+            topology.add_atom(
+                "C{}".format(atom + 1), mdtraj.element.carbon, residue
+            )
+    return topology
+
+
+def _write_pair_xtc(mdtraj, path, topology, separation_nm, n_frames=30):
+    xyz = np.zeros((n_frames, topology.n_atoms, 3), dtype=np.float32)
+    for atom in range(3):
+        xyz[:, atom, :] = (0.0, 0.1 * atom, 0.0)
+        xyz[:, 3 + atom, :] = (separation_nm, 0.1 * atom, 0.0)
+    times = np.arange(n_frames, dtype=float) * TOY_DT_PS
+    mdtraj.Trajectory(xyz=xyz, topology=topology, time=times).save_xtc(str(path))
+
+
+def _contacts_config(tmp_path):
+    return load_config(_write_contacts_config(tmp_path))
+
+
+def _write_contacts_config(tmp_path):
+    path = tmp_path / "msm.yaml"
+    path.write_text(
+        "schema_version: 1\n"
+        "run_name: contacts_toy\n"
+        "workdir: .\n"
+        "input:\n"
+        "  topology: top.pdb\n"
+        '  trajectories: ["traj_*.xtc"]\n'
+        "features:\n"
+        "  - name: contacts\n"
+        "    kind: contacts\n"
+        "    selections:\n"
+        '      - {name: a, selection: "resname ALA"}\n'
+        '      - {name: b, selection: "resname GLY"}\n'
+        "    pairs: [[a, b]]\n"
+        "    cutoff_nm: 0.5\n"
+        "    scheme: closest-heavy\n"
+        "decomposition:\n"
+        "  method: tica\n"
+        "  dim: 2\n"
+        "  lag_ns: 0.01\n"
+        "cluster:\n"
+        "  method: kcenters\n"
+        "  n_microstates: 2\n"
+    )
+    return path
+
+
+def test_contacts_columns_consistent_across_trajectories(
+    tmp_path, msm_runner
+):
+    mdtraj = pytest.importorskip("mdtraj")
+    pytest.importorskip("yaml")
+    topology = _two_residue_topology(mdtraj)
+    mdtraj.Trajectory(
+        xyz=np.zeros((1, topology.n_atoms, 3), dtype=np.float32),
+        topology=topology,
+    ).save_pdb(str(tmp_path / "top.pdb"))
+
+    # traj_a has the residues within the cutoff; traj_b has them far outside
+    # it.  If contacts were re-selected per trajectory, traj_b would contribute
+    # zero columns and the vstack would fail; the fixed column set must instead
+    # be reused so both trajectories yield one column.
+    _write_pair_xtc(mdtraj, tmp_path / "traj_a.xtc", topology, 0.15)
+    _write_pair_xtc(mdtraj, tmp_path / "traj_b.xtc", topology, 2.0)
+
+    run = msm_runner(_contacts_config(tmp_path), keys=("featurize",))
+
+    values = np.load(run / "features/contacts.npy")
+    assert values.shape == (60, 1)
+    assert np.allclose(values[:30], 1.5)
+    assert np.allclose(values[30:], 20.0)
+
+
+def _trim_config(root):
+    path = root / "msm.yaml"
+    path.write_text(
+        "schema_version: 1\n"
+        "run_name: trim_toy\n"
+        "workdir: .\n"
+        "input:\n"
+        "  topology: top.pdb\n"
+        '  trajectories: ["traj_*.xtc"]\n'
+        "  stride: 2\n"
+        "  start_ns: 0.05\n"
+        "  end_ns: 0.25\n"
+        "features:\n"
+        "  - name: distances\n"
+        "    kind: distances\n"
+        "    mode: explicit\n"
+        "    pairs: [[0, 1], [1, 2], [2, 3], [3, 4], [0, 4]]\n"
+    )
+    return load_config(path)
+
+
+def test_featurize_honours_trim_and_stride(toy_traj, msm_runner):
+    # 30 frames at 10 ps; [0.05, 0.25] ns = frames [5, 25); stride 2 -> 10.
+    run = msm_runner(_trim_config(toy_traj.root), keys=("featurize",))
+
+    import json
+
+    data = np.load(run / "features/distances.npy")
+    meta = json.loads((run / "features/time_meta.json").read_text())
+    assert meta["frames_per_traj"] == [10, 10]
+    assert data.shape == (20, 5)
+
+
+# ---------------------------------------------------------------------------
+# TimeMeta serialisation
+# ---------------------------------------------------------------------------
+
+
+def test_time_meta_json_round_trip(tmp_path):
+    import json
+
+    meta = TimeMeta(
+        dt_ps=10.0,
+        dt_ps_effective=20.0,
+        frames_per_traj=(30, 15),
+        total_ns=0.9,
+    )
+    path = tmp_path / "time_meta.json"
+
+    path.write_text(json.dumps(meta.to_dict()) + "\n")
+    restored = TimeMeta.from_dict(json.loads(path.read_text()))
+
+    assert restored == meta
+    assert restored.frames_per_traj == (30, 15)
+    assert restored.lag_frames(40.0) == meta.lag_frames(40.0)
+
+
+# ---------------------------------------------------------------------------
+# Backend without the optional diagnostics method
+# ---------------------------------------------------------------------------
+
+
+class _MinimalBackend:
+    """A backend exposing only the two methods these stages require."""
+
+    name = "minimal"
+    version = None
+
+    def tica(self, features, lag_frames, dim):
+        return np.zeros((sum(len(item) for item in features), dim))
+
+    def cluster(self, projection, method, n_microstates, seed):
+        labels = np.zeros(projection.shape[0], dtype=np.intp)
+        centers = np.zeros((n_microstates, projection.shape[1]))
+        return labels, centers
+
+
+def test_tica_stage_tolerates_backend_without_diagnostics(toy_run):
+    from pdb_md.msm.plan import StageContext
+    from pdb_md.msm.stages.tica import TicaStage
+
+    cfg = load_config(toy_run / "msm.yaml")
+    ctx = StageContext(
+        cfg=cfg,
+        root=toy_run,
+        state=None,
+        log_dir=toy_run / "logs",
+        backend=_MinimalBackend(),
+    )
+    TicaStage(cfg).run(ctx)
+
+    eigenvalues = np.load(toy_run / "tica/eigenvalues.npy")
+    assert eigenvalues.shape == (0,)

@@ -289,6 +289,26 @@ def test_contacts_cutoff_drops_columns(mdtraj):
     assert block.meta["residue_pairs"] == []
 
 
+def test_contacts_reuse_fixed_residue_pairs(mdtraj):
+    # The first trajectory selects the contact columns; a later trajectory
+    # whose geometry would have dropped them must still emit the same columns.
+    topology, close_traj = _two_residue_system(mdtraj, offset_nm=0.15)
+    block = build_feature_blocks(_cfg(_contacts_block()), topology)[0]
+
+    first = compute_block(block, close_traj)
+    assert first.shape == (close_traj.n_frames, 1)
+    assert block.meta["residue_pairs"] == [(0, 1)]
+
+    far_xyz = close_traj.xyz.copy()
+    far_xyz[:, 3:, 0] += 2.0  # push RESB far beyond the 0.5 nm cutoff
+    far_traj = mdtraj.Trajectory(xyz=far_xyz, topology=topology)
+
+    second = compute_block(block, far_traj)
+    assert second.shape == (far_traj.n_frames, 1)
+    assert np.allclose(second[:, 0], 21.5)
+    assert block.meta["residue_pairs"] == [(0, 1)]
+
+
 def test_contacts_requires_cutoff(top):
     block_cfg = _contacts_block(cutoff_nm=None)
     with pytest.raises(ConfigError, match="cutoff_nm"):

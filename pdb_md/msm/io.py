@@ -60,6 +60,27 @@ class TimeMeta:
     frames_per_traj: Tuple[int, ...]
     total_ns: float
 
+    def to_dict(self) -> dict:
+        """Return a JSON-serialisable representation (``frames_per_traj`` as a list)."""
+
+        return {
+            "dt_ps": float(self.dt_ps),
+            "dt_ps_effective": float(self.dt_ps_effective),
+            "frames_per_traj": [int(count) for count in self.frames_per_traj],
+            "total_ns": float(self.total_ns),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "TimeMeta":
+        """Rebuild a :class:`TimeMeta` from :meth:`to_dict` output."""
+
+        return cls(
+            dt_ps=float(data["dt_ps"]),
+            dt_ps_effective=float(data["dt_ps_effective"]),
+            frames_per_traj=tuple(int(count) for count in data["frames_per_traj"]),
+            total_ns=float(data["total_ns"]),
+        )
+
     def lag_frames(self, lag_ns: float) -> int:
         """Convert a lag in nanoseconds to a whole number of effective frames.
 
@@ -85,6 +106,53 @@ def _require_mdtraj():
             hint="pip install 'pdb-md[msm]'",
         )
     return md
+
+
+def load_topology(path: Path) -> "md.Topology":
+    """Load an mdtraj-readable topology file, wrapping failures.
+
+    The caller gets :class:`PreflightError` (not mdtraj's own exception) for a
+    missing or unreadable structure file, so the CLI can report it uniformly.
+    """
+
+    mdtraj = _require_mdtraj()
+    path = Path(path)
+    if not path.is_file():
+        raise PreflightError("topology file not found: {}".format(path))
+    try:
+        return mdtraj.load_topology(str(path))
+    except Exception as exc:
+        raise PreflightError(
+            "cannot read topology {}: {}".format(path, exc)
+        ) from exc
+
+
+def load_first_frame(paths: Sequence[Path], top: "md.Topology") -> "md.Trajectory":
+    """Return a one-frame trajectory read from the first of ``paths``."""
+
+    mdtraj = _require_mdtraj()
+    paths = [Path(path) for path in paths]
+    if not paths:
+        raise PreflightError(
+            "no trajectories available to provide an RMSD reference frame"
+        )
+    chunks = None
+    try:
+        chunks = mdtraj.iterload(str(paths[0]), top=top, chunk=1)
+        first = next(chunks)
+    except StopIteration as exc:
+        raise PreflightError(
+            "trajectory has no frames: {}".format(paths[0])
+        ) from exc
+    except Exception as exc:
+        raise PreflightError(
+            "cannot read the first frame of {}: {}".format(paths[0], exc)
+        ) from exc
+    finally:
+        close = getattr(chunks, "close", None)
+        if close is not None:
+            close()
+    return first[0]
 
 
 def resolve_trajectories(cfg: InputConfig, root: Path) -> List[Path]:

@@ -368,12 +368,15 @@ def _build_contacts(
         suggestion="narrow the selections or raise max_pairs",
     )
 
+    # ``residue_pairs`` is intentionally *absent* here: the first call to
+    # ``compute_block`` selects the columns and stores them, and every later
+    # call (subsequent chunks or trajectories) reuses that fixed set.  Setting
+    # it to ``[]`` would instead lock the block to zero columns.
     meta: Dict[str, Any] = {
         "mode": "contacts",
         "group_pairs": tuple(group_pairs),
         "scheme": block_cfg.scheme,
         "cutoff_nm": float(block_cfg.cutoff_nm),
-        "residue_pairs": [],
     }
     return FeatureBlock(block_cfg.name, "contacts", tuple(pairs), meta)
 
@@ -518,6 +521,25 @@ def _min_group_distance(
 
 def _compute_contacts(block: FeatureBlock, traj: Any, mdtraj: Any) -> np.ndarray:
     n_frames = int(traj.n_frames)
+    fixed = block.meta.get("residue_pairs")
+
+    if fixed is not None:
+        # A fixed column set was selected by an earlier chunk/trajectory; reuse
+        # it verbatim so every trajectory contributes the same columns.
+        residue_pairs = [(int(a), int(b)) for a, b in fixed]
+        if not residue_pairs:
+            return np.zeros((n_frames, 0), dtype=np.float32)
+        distances, _ = mdtraj.compute_contacts(
+            traj,
+            contacts=np.asarray(residue_pairs, dtype=np.int32),
+            scheme=block.meta.get("scheme", "closest-heavy"),
+            ignore_nonprotein=False,
+        )
+        return np.asarray(
+            np.asarray(distances, dtype=np.float64) * _NM_TO_ANGSTROM,
+            dtype=np.float32,
+        )
+
     residue_pairs = _residue_pairs_from_groups(
         traj.topology, block.meta.get("group_pairs", ())
     )

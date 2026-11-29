@@ -37,14 +37,35 @@ _REQUIRED = ("mdtraj", "deeptime")
 
 
 def stage_factories() -> Dict[str, StageFactory]:
-    """Registry of stage constructors.
+    """Registry of stage constructors, keyed by stage key.
 
-    Task 7 onwards populates this mapping with the implemented stages.  An
-    empty registry keeps the command group importable without the optional
-    engines.
+    Imports are deferred so ``pdb-md msm --help`` stays importable without the
+    optional MSM dependencies.  Later tasks add ``build``, ``validate``, ...
+    here without touching the planner.
     """
 
-    return {}
+    from .stages.cluster import ClusterStage
+    from .stages.featurize import FeaturizeStage
+    from .stages.tica import TicaStage
+
+    return {
+        "featurize": FeaturizeStage,
+        "tica": TicaStage,
+        "cluster": ClusterStage,
+    }
+
+
+def _build_backend(cfg) -> object:
+    """Construct the configured MSM backend.
+
+    Kept as a small seam so tests can substitute a fake backend without
+    importing the optional engines.  A :class:`BackendError` propagates to the
+    command's normal error path (exit code 1).
+    """
+
+    from .backends import get_backend
+
+    return get_backend(cfg)
 
 
 def _select_keys(
@@ -205,6 +226,9 @@ def _run_pipeline(
         )
     selected = [by_key[key] for key in keys]
 
+    # Only a real run constructs the backend; ``--dry-run`` returns above.
+    backend = _build_backend(cfg)
+
     with RunLock(cfg.root / ".lock"):
         state = MsmState.load(cfg.root / "state.json", cfg.run_name)
         state.set_config_hash(sha256_file(config))
@@ -216,7 +240,15 @@ def _run_pipeline(
             force=force or only is not None,
         )
         _echo_actions(actions)
-        execute(selected, actions, state, cfg, cfg.root, cfg.root / "logs")
+        execute(
+            selected,
+            actions,
+            state,
+            cfg,
+            cfg.root,
+            cfg.root / "logs",
+            backend=backend,
+        )
     return 0
 
 
@@ -305,6 +337,7 @@ def stage_cmd(
                 ),
             )
 
+        backend = _build_backend(cfg)
         with RunLock(cfg.root / ".lock"):
             state = MsmState.load(cfg.root / "state.json", cfg.run_name)
             state.set_config_hash(sha256_file(config))
@@ -312,7 +345,15 @@ def stage_cmd(
                 selected, state, cfg, cfg.root, force=True
             )
             _echo_actions(actions)
-            execute(selected, actions, state, cfg, cfg.root, cfg.root / "logs")
+            execute(
+                selected,
+                actions,
+                state,
+                cfg,
+                cfg.root,
+                cfg.root / "logs",
+                backend=backend,
+            )
     except MsmError as exc:
         typer.echo(exc.render(), err=True)
         raise typer.Exit(exc.exit_code)

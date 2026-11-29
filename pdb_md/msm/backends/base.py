@@ -47,6 +47,16 @@ class Backend(Protocol):
         """Fit tICA and return the concatenated ``(n_frames, dim)`` projection."""
         ...
 
+    def tica_diagnostics(
+        self, features: List[np.ndarray], lag_frames: int, dim: int
+    ) -> Dict[str, Any]:
+        """Optional diagnostics from the same tICA fit (e.g. singular values).
+
+        Backends are not required to implement this.  Stage code probes for it
+        with ``getattr`` and records an empty array when it is absent.
+        """
+        ...
+
     def cluster(
         self,
         projection: np.ndarray,
