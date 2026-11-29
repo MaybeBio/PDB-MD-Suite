@@ -34,7 +34,11 @@ except ImportError:  # pragma: no cover - exercised only without the msm extra
 #: Frames per chunk yielded by :func:`iter_chunks`.
 _CHUNK_FRAMES = 100
 
-#: Tolerance for "uniform spacing" inside one trajectory, in ps.
+#: Frames per chunk used when only time metadata is needed.  Large enough to
+#: amortize per-chunk overhead, small enough to keep memory bounded.
+_TIME_CHUNK_FRAMES = 1000
+
+#: Minimum tolerance for "uniform spacing" inside one trajectory, in ps.
 _DT_ATOL_PS = 1e-3
 
 #: Tolerance for the frame spacing to agree across trajectories, in ps.
@@ -115,19 +119,40 @@ def _time_scale(time_unit: str) -> float:
 
 
 def _fallback_dt(cfg: InputConfig) -> float:
-    """Use ``input.dt_ps`` when a trajectory carries no usable time array."""
+    """Use ``input.dt_ps`` when a trajectory carries no usable time array.
+
+    ``input.dt_ps`` is already in picoseconds, so it is *not* rescaled by
+    ``time_unit`` (that factor applies only to the trajectory's ``time``
+    array).
+    """
 
     if cfg.dt_ps is None:
         raise PreflightError(
             "cannot infer the time step: trajectory has no usable time array "
             "and input.dt_ps is not set"
         )
-    dt_ps = float(cfg.dt_ps) * _time_scale(cfg.time_unit)
+    dt_ps = float(cfg.dt_ps)
     if not dt_ps > 0:
         raise PreflightError(
             "input.dt_ps must be positive (got {})".format(cfg.dt_ps)
         )
     return dt_ps
+
+
+def _uniformity_tolerance(values: np.ndarray) -> float:
+    """Tolerance for uniform spacing, widened for float32 XTC timestamps.
+
+    XTC stores time as float32, so the quantization of a timestamp near
+    ``values.max()`` bounds the precision of any diff.  Four float32 ULPs
+    comfortably cover the jitter of valid data while still rejecting genuinely
+    irregular spacing.
+    """
+
+    try:
+        spacing = float(np.spacing(np.float32(float(values.max()))))
+    except (OverflowError, ValueError):  # pragma: no cover - pathological input
+        spacing = 0.0
+    return max(_DT_ATOL_PS, 4.0 * spacing)
 
 
 def _trajectory_spacing(
@@ -153,7 +178,10 @@ def _trajectory_spacing(
         return _fallback_dt(cfg), None
 
     dt_ps = float(np.median(diffs))
-    if not dt_ps > 0 or not np.allclose(diffs, dt_ps, atol=_DT_ATOL_PS):
+    tolerance = _uniformity_tolerance(values)
+    if not dt_ps > 0 or not np.allclose(
+        diffs, dt_ps, rtol=0.0, atol=tolerance
+    ):
         raise PreflightError(
             "time step is not uniform in {}: spacings range from {} to {} ps".format(
                 path, float(np.min(diffs)), float(np.max(diffs))
@@ -168,10 +196,14 @@ def build_time_meta(
     """Read each trajectory's time array and derive a :class:`TimeMeta`.
 
     The raw frame spacing is the median of all within-trajectory spacings; it
-    must be uniform inside each trajectory (``atol=1e-3`` ps) and agree across
-    trajectories (``1e-6`` ps).  ``time_unit`` of ``"ns"`` scales the stored
-    array by 1000; ``"auto"``/``"ps"`` treat it as picoseconds.  When the time
-    array is missing, empty, or all zeros, ``input.dt_ps`` is required.
+    must be uniform inside each trajectory (float32-aware tolerance) and agree
+    across trajectories (``1e-6`` ps).  ``time_unit`` of ``"ns"`` scales the
+    stored array by 1000; ``"auto"``/``"ps"`` treat it as picoseconds.  When
+    the time array is missing, empty, or all zeros, ``input.dt_ps`` is
+    required (it already is in picoseconds, so it is never rescaled).
+
+    Coordinates are streamed with ``mdtraj.iterload`` so only the time arrays
+    and frame counts are retained; full trajectories are never held in memory.
 
     ``start_ns``/``end_ns`` are applied per trajectory by frame index, then
     ``input.stride`` reduces the frame count.
@@ -189,9 +221,18 @@ def build_time_meta(
     frame_counts: List[int] = []
 
     for path in paths:
-        traj = mdtraj.load(str(path), top=top)
-        n_frames = int(traj.n_frames)
-        dt_ps, diffs = _trajectory_spacing(getattr(traj, "time", None), cfg, path)
+        time_chunks: List[np.ndarray] = []
+        n_frames = 0
+        for chunk in mdtraj.iterload(
+            str(path), top=top, chunk=_TIME_CHUNK_FRAMES
+        ):
+            n_frames += int(chunk.n_frames)
+            chunk_time = getattr(chunk, "time", None)
+            if chunk_time is not None:
+                time_chunks.append(np.asarray(chunk_time, dtype=float))
+        time = np.concatenate(time_chunks) if time_chunks else None
+
+        dt_ps, diffs = _trajectory_spacing(time, cfg, path)
         dt_values.append(dt_ps)
         if diffs is not None:
             all_diffs.append(diffs)

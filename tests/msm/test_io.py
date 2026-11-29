@@ -98,6 +98,35 @@ def test_nonuniform_time_spacing_raises(toy_traj, toy_cfg, top):
         build_time_meta(toy_cfg(trajectories=("traj_c.xtc",)), toy_traj.root, top)
 
 
+def test_alternating_spacing_raises(toy_traj, toy_cfg, top):
+    spacings = np.where(np.arange(29) % 2 == 0, 1.0, 2.0)
+    times = np.concatenate([[0.0], np.cumsum(spacings)])
+    toy_traj.write("traj_c.xtc", times=times)
+    with pytest.raises(PreflightError, match="time step"):
+        build_time_meta(toy_cfg(trajectories=("traj_c.xtc",)), toy_traj.root, top)
+
+
+def test_large_float32_offset_small_spacing_loads(toy_traj, toy_cfg, top):
+    # XTC timestamps are float32; a large offset with 0.1 ps spacing must not
+    # trip the uniformity check once the float32-aware tolerance is applied.
+    times = 5e5 + np.arange(30, dtype=float) * 0.1
+    toy_traj.write("traj_c.xtc", times=times)
+    meta = build_time_meta(toy_cfg(trajectories=("traj_c.xtc",)), toy_traj.root, top)
+    assert meta.frames_per_traj == (30,)
+    assert meta.dt_ps == pytest.approx(0.1, abs=0.05)
+
+
+def test_build_time_meta_streams_without_loading_full_trajectories(
+    toy_traj, toy_cfg, top, monkeypatch
+):
+    def _boom(*args, **kwargs):
+        raise AssertionError("build_time_meta must not call mdtraj.load")
+
+    monkeypatch.setattr(io.md, "load", _boom)
+    meta = build_time_meta(toy_cfg(), toy_traj.root, top)
+    assert meta.frames_per_traj == (30, 30) and meta.dt_ps == 10.0
+
+
 def _traj_with_time(mdtraj, topology, time):
     if time is None:
         # mdtraj's ``time`` setter rejects None, so override the property.
@@ -120,10 +149,17 @@ def _traj_with_time(mdtraj, topology, time):
     )
 
 
+def _fake_iterload(fake):
+    def _iterload(path, top=None, chunk=1000, **kwargs):
+        yield fake
+
+    return _iterload
+
+
 def test_missing_time_with_dt_ps_fallback(toy_traj, toy_cfg, top, monkeypatch):
     mdtraj = pytest.importorskip("mdtraj")
     fake = _traj_with_time(mdtraj, top, None)
-    monkeypatch.setattr(io.md, "load", lambda path, top=None: fake)
+    monkeypatch.setattr(io.md, "iterload", _fake_iterload(fake))
 
     meta = build_time_meta(toy_cfg(time_unit="ps", dt_ps=10.0), toy_traj.root, top)
     assert meta.dt_ps == 10.0
@@ -134,7 +170,7 @@ def test_missing_time_with_dt_ps_fallback(toy_traj, toy_cfg, top, monkeypatch):
 def test_missing_time_without_dt_ps_raises(toy_traj, toy_cfg, top, monkeypatch):
     mdtraj = pytest.importorskip("mdtraj")
     fake = _traj_with_time(mdtraj, top, None)
-    monkeypatch.setattr(io.md, "load", lambda path, top=None: fake)
+    monkeypatch.setattr(io.md, "iterload", _fake_iterload(fake))
 
     with pytest.raises(PreflightError, match="dt_ps"):
         build_time_meta(toy_cfg(), toy_traj.root, top)
@@ -143,10 +179,26 @@ def test_missing_time_without_dt_ps_raises(toy_traj, toy_cfg, top, monkeypatch):
 def test_all_zero_time_with_dt_ps_fallback(toy_traj, toy_cfg, top, monkeypatch):
     mdtraj = pytest.importorskip("mdtraj")
     fake = _traj_with_time(mdtraj, top, np.zeros(30, dtype=float))
-    monkeypatch.setattr(io.md, "load", lambda path, top=None: fake)
+    monkeypatch.setattr(io.md, "iterload", _fake_iterload(fake))
 
     meta = build_time_meta(toy_cfg(dt_ps=5.0), toy_traj.root, top)
     assert meta.dt_ps == 5.0
+
+
+@pytest.mark.parametrize("time", [None, np.zeros(30, dtype=float)])
+def test_ns_unit_does_not_scale_dt_ps_fallback(
+    toy_traj, toy_cfg, top, monkeypatch, time
+):
+    # ``input.dt_ps`` is always picoseconds; time_unit only describes the
+    # trajectory's time array, so the fallback must stay 10.0, not 10000.
+    mdtraj = pytest.importorskip("mdtraj")
+    fake = _traj_with_time(mdtraj, top, time)
+    monkeypatch.setattr(io.md, "iterload", _fake_iterload(fake))
+
+    meta = build_time_meta(toy_cfg(time_unit="ns", dt_ps=10.0), toy_traj.root, top)
+    assert meta.dt_ps == 10.0
+    assert meta.dt_ps_effective == 10.0
+    assert meta.total_ns == pytest.approx(0.6)  # 2 x 30 frames x 10 ps
 
 
 def test_lag_shorter_than_effective_spacing_raises(toy_traj, toy_cfg, top):
