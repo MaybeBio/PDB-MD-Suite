@@ -330,3 +330,66 @@ def test_stage_context_defaults_backend_to_none(cfg, root):
     state = MsmState.load(root / "state.json", cfg.run_name)
     ctx = StageContext(cfg=cfg, root=root, state=state, log_dir=root / "logs")
     assert ctx.backend is None
+
+
+class ChainStage:
+    """Stage with configurable deps and an input seed for invalidation tests."""
+
+    def __init__(self, key, deps, input_seed, artifact):
+        self.key = key
+        self.deps = deps
+        self.input_seed = input_seed
+        self.artifact = artifact
+        self.ran = False
+
+    def input_hash(self, cfg, root):
+        return sha256_text(self.input_seed)
+
+    def artifacts(self, cfg, root):
+        return [root / self.artifact]
+
+    def run(self, ctx):
+        self.ran = True
+        (ctx.root / self.artifact).write_bytes(b"new")
+
+    def verify(self, cfg, root):
+        assert (root / self.artifact).exists()
+
+
+def _done_chain(cfg, root, stages):
+    state = MsmState.load(root / "state.json", cfg.run_name)
+    for stage in stages:
+        (root / stage.artifact).write_bytes(b"old")
+        state.mark_done(
+            stage.key, stage.input_hash(cfg, root), [root / stage.artifact]
+        )
+    return state
+
+
+def test_upstream_rerun_propagates_to_dependent(cfg, root):
+    a = ChainStage("featurize", (), "a-v1", "a.npy")
+    b = ChainStage("tica", ("featurize",), "b", "b.npy")
+    state = _done_chain(cfg, root, [a, b])
+
+    # The upstream input changed, so its action is run; b's own inputs are
+    # still current, so it would be skipped without dependency propagation.
+    a.input_seed = "a-v2"
+    actions = compute_actions([a, b], state, cfg, root)
+    assert [action.decision for action in actions] == ["run", "skip"]
+
+    execute([a, b], actions, state, cfg, root, root / "logs")
+    assert a.ran and b.ran
+
+
+def test_upstream_rerun_propagates_transitively(cfg, root):
+    a = ChainStage("featurize", (), "a-v1", "a.npy")
+    b = ChainStage("tica", ("featurize",), "b", "b.npy")
+    c = ChainStage("cluster", ("tica",), "c", "c.npy")
+    state = _done_chain(cfg, root, [a, b, c])
+
+    a.input_seed = "a-v2"
+    actions = compute_actions([a, b, c], state, cfg, root)
+    assert [action.decision for action in actions] == ["run", "skip", "skip"]
+
+    execute([a, b, c], actions, state, cfg, root, root / "logs")
+    assert a.ran and b.ran and c.ran

@@ -3,6 +3,10 @@
 import subprocess
 import sys
 
+from pdb_md.msm import cli as msm_cli
+from pdb_md.msm.config import load_config
+from pdb_md.msm.state import MsmState, sha256_text
+
 ENGINES = ("deeptime", "mdtraj", "matplotlib", "pyemma", "msmbuilder")
 
 
@@ -74,3 +78,151 @@ def test_status_without_state_says_no_run_state(tmp_path):
     r = _run("msm", "status", str(tmp_path))
     assert r.returncode == 0
     assert "no run state" in r.stdout
+
+
+class _ChainStage:
+    """Dummy stage for in-process planning tests."""
+
+    def __init__(self, key, deps, input_seed, artifact):
+        self.key = key
+        self.deps = deps
+        self.input_seed = input_seed
+        self.artifact = artifact
+        self.ran = False
+
+    def input_hash(self, cfg, root):
+        return sha256_text(self.input_seed)
+
+    def artifacts(self, cfg, root):
+        return [root / self.artifact]
+
+    def run(self, ctx):
+        self.ran = True
+        (ctx.root / self.artifact).write_bytes(b"new")
+
+    def verify(self, cfg, root):
+        pass
+
+
+def test_dry_run_propagates_upstream_rerun(tmp_path, monkeypatch, capsys):
+    config = _minimal_config(tmp_path)
+    cfg = load_config(config)
+    a = _ChainStage("featurize", (), "a-v1", "a.npy")
+    b = _ChainStage("tica", ("featurize",), "b", "b.npy")
+    (cfg.root / "a.npy").write_bytes(b"old")
+    (cfg.root / "b.npy").write_bytes(b"old")
+
+    state = MsmState.load(cfg.root / "state.json", cfg.run_name)
+    state.mark_done("featurize", sha256_text("a-v0"), [cfg.root / "a.npy"])
+    state.mark_done("tica", sha256_text("b"), [cfg.root / "b.npy"])
+    state.save()
+    before = (cfg.root / "state.json").read_text()
+
+    monkeypatch.setattr(
+        msm_cli,
+        "stage_factories",
+        lambda: {"featurize": lambda cfg: a, "tica": lambda cfg: b},
+    )
+    code = msm_cli._run_pipeline(config, True, False, None, None, None, False)
+    out = capsys.readouterr().out
+    lines = {
+        line.split(":")[0]: line
+        for line in out.splitlines()
+        if ":" in line
+    }
+
+    assert code == 0
+    assert lines["featurize"].startswith("featurize: run")
+    assert lines["tica"].startswith("tica: run")
+    assert "upstream rerun" in lines["tica"]
+    # Nothing ran and the existing state file was not touched.
+    assert not a.ran and not b.ran
+    assert (cfg.root / "state.json").read_text() == before
+    assert not (cfg.root / "logs").exists()
+
+
+def test_only_selects_one_stage_and_implies_force(tmp_path, monkeypatch, capsys):
+    config = _minimal_config(tmp_path)
+    cfg = load_config(config)
+    macro = _ChainStage("macro", (), "macro-input", "macro.npy")
+    (cfg.root / "macro.npy").write_bytes(b"old")
+
+    state = MsmState.load(cfg.root / "state.json", cfg.run_name)
+    state.mark_done("macro", macro.input_hash(cfg, cfg.root), [cfg.root / "macro.npy"])
+    state.save()
+
+    monkeypatch.setattr(
+        msm_cli, "stage_factories", lambda: {"macro": lambda cfg: macro}
+    )
+    code = msm_cli._run_pipeline(config, True, False, None, None, "macro", False)
+    lines = capsys.readouterr().out.strip().splitlines()
+
+    assert code == 0
+    assert len(lines) == 1
+    assert lines[0].startswith("macro: run")
+    assert "forced" in lines[0]
+    assert not macro.ran
+
+
+def test_from_to_range_is_inclusive(tmp_path):
+    config = _minimal_config(tmp_path)
+    r = _run("msm", "run", str(config), "--dry-run", "--from", "tica", "--to", "build")
+    assert r.returncode == 0, r.stderr
+    keys = [line.split(":")[0] for line in r.stdout.splitlines() if line.strip()]
+    assert keys == ["tica", "cluster", "build"]
+
+
+def test_unknown_stage_key_errors(tmp_path):
+    config = _minimal_config(tmp_path)
+    r = _run("msm", "run", str(config), "--dry-run", "--only", "nope")
+    assert r.returncode == 2
+    assert "unknown stage 'nope'" in r.stderr
+
+
+def test_inverted_range_runs_nothing(tmp_path):
+    config = _minimal_config(tmp_path)
+    r = _run(
+        "msm", "run", str(config), "--dry-run", "--from", "report", "--to", "featurize"
+    )
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == ""
+    assert not (tmp_path / "state.json").exists()
+    assert not (tmp_path / "logs").exists()
+
+
+def test_status_on_populated_state_prints_table(tmp_path):
+    cfg = load_config(_minimal_config(tmp_path))
+    artifact = cfg.root / "x.npy"
+    artifact.write_bytes(b"x")
+    state = MsmState.load(cfg.root / "state.json", cfg.run_name)
+    state.mark_done("featurize", "h", [artifact])
+    state.mark_failed("tica", "boom")
+    state.save()
+
+    r = _run("msm", "status", str(tmp_path))
+    assert r.returncode == 0
+    assert "stage" in r.stdout and "status" in r.stdout and "last error" in r.stdout
+    assert "featurize" in r.stdout and "done" in r.stdout
+    assert "tica" in r.stdout and "failed" in r.stdout and "boom" in r.stdout
+
+
+def test_stage_runs_exactly_one_stage(tmp_path, monkeypatch):
+    config = _minimal_config(tmp_path)
+    a = _ChainStage("featurize", (), "a", "a.npy")
+    b = _ChainStage("tica", ("featurize",), "b", "b.npy")
+    monkeypatch.setattr(
+        msm_cli,
+        "stage_factories",
+        lambda: {"featurize": lambda cfg: a, "tica": lambda cfg: b},
+    )
+
+    msm_cli.stage_cmd("featurize", config)
+    assert a.ran and not b.ran
+    assert (tmp_path / "state.json").exists()
+
+
+def test_stage_without_registered_stages_errors(tmp_path):
+    config = _minimal_config(tmp_path)
+    r = _run("msm", "stage", "featurize", str(config))
+    assert r.returncode == 2
+    assert "no stages registered" in r.stderr

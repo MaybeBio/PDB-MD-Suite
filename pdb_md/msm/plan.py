@@ -205,6 +205,12 @@ def execute(
 ) -> None:
     """Run every stage whose action is ``run``.
 
+    Stages are processed in plan order and dependency invalidation is
+    propagated within this invocation: a stage also runs when any of its
+    ``deps`` ran, transitively, even if its precomputed action was ``skip``.
+    That keeps a stale upstream artifact from leaving downstream stages
+    marked current for one extra run.
+
     ``dry_run`` returns immediately without touching the filesystem: no state,
     no log directory, and no stage code.  Each real run is recorded as started,
     then after ``run`` + ``verify`` as done; any exception marks the stage
@@ -217,20 +223,20 @@ def execute(
     root = Path(root)
     log_dir = Path(log_dir)
     by_key = {action.key: action for action in actions}
-    pending = [
-        stage
-        for stage in stages
-        if by_key.get(stage.key) is not None
-        and by_key[stage.key].decision == "run"
-    ]
-
-    if pending:
-        log_dir.mkdir(parents=True, exist_ok=True)
 
     _record_tools(state, cfg)
     state.save()
 
-    for stage in pending:
+    ran: "set[str]" = set()
+    log_ready = False
+    for stage in stages:
+        action = by_key.get(stage.key)
+        scheduled = action is not None and action.decision == "run"
+        if not scheduled and not any(dep in ran for dep in stage.deps):
+            continue
+        if not log_ready:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_ready = True
         input_hash = stage.input_hash(cfg, root)
         state.mark_running(stage.key, input_hash)
         state.save()
@@ -250,3 +256,4 @@ def execute(
             state.mark_failed(stage.key, str(exc))
             state.save()
             raise
+        ran.add(stage.key)

@@ -171,14 +171,24 @@ def _run_pipeline(
                 force=force or only is not None,
             )
         }
+        ran: "set[str]" = set()
         for key in keys:
             action = actions.get(key)
-            if action is None:
-                typer.echo("{}: run — no stage registered".format(key))
+            stage = by_key.get(key)
+            if stage is None:
+                # No stage is wired yet; it would run once registered.
+                decision, reason = "run", "no stage registered"
+            elif action is None:
+                decision, reason = "run", "no action computed"
+            elif action.decision == "run":
+                decision, reason = "run", action.reason
+            elif any(dep in ran for dep in stage.deps):
+                decision, reason = "run", "upstream rerun"
             else:
-                typer.echo(
-                    "{}: {} — {}".format(action.key, action.decision, action.reason)
-                )
+                decision, reason = "skip", action.reason
+            typer.echo("{}: {} — {}".format(key, decision, reason))
+            if decision == "run":
+                ran.add(key)
         return 0
 
     if not stages:
