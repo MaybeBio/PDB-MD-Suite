@@ -34,6 +34,7 @@ dependencies = [
 
 [project.optional-dependencies]
 md = ["PyYAML>=6"]
+msm = ["deeptime>=0.5", "mdtraj>=1.9", "matplotlib>=3.5"]
 test = ["pytest>=8", "PyYAML>=6"]
 
 [project.urls]

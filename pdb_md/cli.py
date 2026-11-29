@@ -13,9 +13,11 @@ from .termini import strip_5_phosphate
 from .neighbor import find_neighbors, atom_identity
 from .restrain import restrain_topology
 from .md.cli import md_app
+from .msm.cli import msm_app
 
 app = typer.Typer(help="Pre- and post-processing toolkit for PDB/MMCIF structure files in molecular dynamics workflows.", no_args_is_help=True)
 app.add_typer(md_app, name="md")
+app.add_typer(msm_app, name="msm")
 
 @app.command("select", no_args_is_help=True)
 def select_cmd(
