@@ -15,7 +15,7 @@ PyYAML is an optional dependency, imported only when a config is loaded, so
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple, Union
 
 from .errors import ConfigError
 
@@ -126,7 +126,7 @@ class FeatureBlockConfig:
     name: str
     kind: str
     selections: Tuple[SelectionSpec, ...] = ()
-    pairs: Tuple[Tuple[str, str], ...] = ()
+    pairs: Tuple[Tuple[Union[str, int], Union[str, int]], ...] = ()
     mode: str = "all"
     max_pairs: int = 50000
     cutoff_nm: Optional[float] = None
@@ -472,25 +472,45 @@ def _parse_selections(raw: Any, context: str, errors: List[str]) -> Tuple[Select
     return tuple(selections)
 
 
-def _parse_pairs(raw: Any, context: str, errors: List[str]) -> Tuple[Tuple[str, str], ...]:
+def _parse_pairs(
+    raw: Any, context: str, errors: List[str], allow_int: bool = False
+) -> Tuple[Tuple[Union[str, int], Union[str, int]], ...]:
+    """Parse ``pairs`` entries.
+
+    ``allow_int`` is set for ``mode: explicit``, where an endpoint may be a
+    literal atom index instead of a selection name.  Booleans are still
+    rejected (YAML ``true``/``false`` are not atom indices).
+    """
+
     if raw is None:
         return ()
     if not isinstance(raw, (list, tuple)):
         errors.append("{} must be a list of two-element lists".format(context))
         return ()
-    pairs: List[Tuple[str, str]] = []
+
+    def _endpoint(value: Any, label: str) -> Union[str, int]:
+        if allow_int and isinstance(value, int) and not isinstance(value, bool):
+            return value
+        return _as_str(value, label, errors)
+
+    pairs: List[Tuple[Union[str, int], Union[str, int]]] = []
     for index, item in enumerate(raw, 1):
         if not isinstance(item, (list, tuple)) or len(item) != 2:
+            endpoint_kind = (
+                "selection names or atom indices"
+                if allow_int
+                else "selection names"
+            )
             errors.append(
-                "{}[{}] must be a two-element list of selection names".format(
-                    context, index
+                "{}[{}] must be a two-element list of {}".format(
+                    context, index, endpoint_kind
                 )
             )
             continue
         pairs.append(
             (
-                _as_str(item[0], "{}[{}][0]".format(context, index), errors),
-                _as_str(item[1], "{}[{}][1]".format(context, index), errors),
+                _endpoint(item[0], "{}[{}][0]".format(context, index)),
+                _endpoint(item[1], "{}[{}][1]".format(context, index)),
             )
         )
     return tuple(pairs)
@@ -533,7 +553,12 @@ def _parse_features(raw: Any, errors: List[str]) -> Tuple[FeatureBlockConfig, ..
                 selections=_parse_selections(
                     m.get("selections"), context + ".selections", errors
                 ),
-                pairs=_parse_pairs(m.get("pairs"), context + ".pairs", errors),
+                pairs=_parse_pairs(
+                    m.get("pairs"),
+                    context + ".pairs",
+                    errors,
+                    allow_int=(mode == "explicit"),
+                ),
                 mode=mode,
                 max_pairs=max_pairs,
                 cutoff_nm=_optional_float(

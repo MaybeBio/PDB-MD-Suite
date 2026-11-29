@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from pdb_md.msm.config import FeatureBlockConfig, SelectionSpec
+from pdb_md.msm import features
+from pdb_md.msm.config import FeatureBlockConfig, SelectionSpec, load_config
 from pdb_md.msm.errors import ConfigError
 from pdb_md.msm.features import (
     AtomPair,
@@ -125,10 +126,66 @@ def test_explicit_mode_accepts_atom_index_pairs(top):
     assert block.meta["mode"] == "explicit"
 
 
+def test_explicit_integer_pairs_load_from_yaml(tmp_path, top):
+    pytest.importorskip("yaml")
+    path = tmp_path / "msm.yaml"
+    path.write_text(
+        "schema_version: 1\n"
+        "run_name: explicit\n"
+        "workdir: .\n"
+        "input:\n"
+        "  topology: top.pdb\n"
+        '  trajectories: ["traj.xtc"]\n'
+        "features:\n"
+        "  - name: explicit_pairs\n"
+        "    kind: distances\n"
+        "    mode: explicit\n"
+        "    pairs: [[0, 2]]\n"
+    )
+
+    cfg = load_config(path)
+    assert cfg.features[0].pairs == ((0, 2),)
+
+    block = build_feature_blocks(cfg, top)[0]
+    assert [(pair.i, pair.j) for pair in block.pairs] == [(0, 2)]
+
+
 def test_max_pairs_guard(top):
     with pytest.raises(ConfigError, match="max_pairs") as excinfo:
         build_feature_blocks(_cfg(_dist_block(max_pairs=2)), top)
     assert "mode: min" in str(excinfo.value)
+
+
+def test_max_pairs_guard_runs_before_expansion(monkeypatch, mdtraj):
+    # 100 x 100 would build 10k AtomPairs under the old late guard; the
+    # pre-expansion check must reject it without constructing a single pair.
+    topology = mdtraj.Topology()
+    chain = topology.add_chain()
+    residue = topology.add_residue("BIG", chain)
+    for index in range(200):
+        topology.add_atom("C{}".format(index + 1), mdtraj.element.carbon, residue)
+    selection_a = "index " + " ".join(str(i) for i in range(100))
+    selection_b = "index " + " ".join(str(i) for i in range(100, 200))
+    block_cfg = FeatureBlockConfig(
+        name="big",
+        kind="distances",
+        selections=(SelectionSpec("a", selection_a), SelectionSpec("b", selection_b)),
+        pairs=(("a", "b"),),
+        mode="all",
+        max_pairs=50,
+    )
+
+    constructed = []
+    real_atom_pair = features.AtomPair
+
+    def counting_atom_pair(i, j, label):
+        constructed.append((i, j))
+        return real_atom_pair(i, j, label)
+
+    monkeypatch.setattr(features, "AtomPair", counting_atom_pair)
+    with pytest.raises(ConfigError, match="max_pairs"):
+        build_feature_blocks(_cfg(block_cfg), topology)
+    assert constructed == []
 
 
 def test_unknown_selection_raises_config_error(top):
@@ -291,6 +348,26 @@ def test_rmsd_zero_for_reference_frame(toy_traj, top, mdtraj):
     assert values.dtype == np.float32
     assert values[0, 0] == pytest.approx(0.0, abs=1e-5)
     assert tuple(block.meta["atom_indices"]) == (0, 1, 2, 3, 4)
+
+
+def test_rmsd_reports_angstroms(toy_traj, top, mdtraj):
+    # A 0.1 nm internal deformation must show up as ~0.5 A after optimal
+    # superposition, not ~0.05 (mdtraj's native nm).
+    traj = mdtraj.load(str(toy_traj.paths[0]), top=top)
+    reference_xyz = traj.xyz[:1].copy()
+    reference_xyz[0, 0, 0] += 0.1  # nm
+    reference = mdtraj.Trajectory(xyz=reference_xyz, topology=top)
+    block_cfg = FeatureBlockConfig(
+        name="rmsd", kind="rmsd", selection="name C1 C2"
+    )
+
+    block = build_feature_blocks(_cfg(block_cfg), top, reference=reference)[0]
+    values = compute_block(block, traj)
+
+    manual_nm = mdtraj.rmsd(traj, reference, atom_indices=np.array([0, 1]))[0]
+    expected_angstrom = manual_nm * 10.0
+    assert expected_angstrom > 0.1  # guards against the missing x10
+    assert values[0, 0] == pytest.approx(expected_angstrom, rel=1e-4)
 
 
 # ---------------------------------------------------------------------------

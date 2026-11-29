@@ -174,3 +174,51 @@ def test_tpt_indices_are_bounds_checked(tmp_path):
     cfg = write_minimal_yaml(tmp_path, tpt={"source": 0, "sink": 9})
     with pytest.raises(ConfigError, match="tpt.sink"):
         load_config(cfg)
+
+
+def test_explicit_mode_accepts_integer_pair_endpoints(tmp_path):
+    cfg = write_minimal_yaml(
+        tmp_path,
+        features=[
+            {
+                "name": "explicit",
+                "kind": "distances",
+                "mode": "explicit",
+                "pairs": [[0, 2], [1, 4]],
+            }
+        ],
+    )
+    loaded = load_config(cfg)
+    assert loaded.features[0].pairs == ((0, 2), (1, 4))
+
+
+def test_explicit_mode_still_accepts_selection_name_pairs(tmp_path):
+    cfg = write_minimal_yaml(
+        tmp_path,
+        features=[
+            {
+                "name": "explicit",
+                "kind": "distances",
+                "mode": "explicit",
+                "pairs": [["a", "b"]],
+            }
+        ],
+    )
+    loaded = load_config(cfg)
+    assert loaded.features[0].pairs == (("a", "b"),)
+
+
+def test_integer_pair_endpoints_rejected_outside_explicit_mode(tmp_path):
+    cfg = write_minimal_yaml(
+        tmp_path,
+        features=[
+            {
+                "name": "bad",
+                "kind": "distances",
+                "mode": "all",
+                "pairs": [[0, 2]],
+            }
+        ],
+    )
+    with pytest.raises(ConfigError, match="must be a string"):
+        load_config(cfg)

@@ -5,10 +5,9 @@ atom indices once (against a topology), and :func:`compute_block` turns the
 block plus a trajectory into a ``float32`` array of shape
 ``(n_frames, n_features)``.
 
-Units: mdtraj reports distances in nanometers; every distance-like feature is
-converted to Angstroms (``x 10``) so the MSM input matches the rest of this
-toolkit.  Dihedral values stay in radians and RMSD in Angstroms (mdtraj's
-native units for those).
+Units: mdtraj reports distances and RMSD in nanometers; both are converted to
+Angstroms (``x 10``) so the MSM input matches the rest of this toolkit.
+Dihedral values stay in radians (mdtraj's native unit).
 
 Three pair modes are supported for distance/contact blocks:
 
@@ -239,8 +238,8 @@ def _build_distances(
     mode = block_cfg.mode
 
     if mode == "explicit":
+        _guard_max_pairs(block_cfg.name, len(block_cfg.pairs), block_cfg.max_pairs)
         pairs = _build_explicit_pairs(block_cfg, topology, resolved)
-        _guard_max_pairs(block_cfg.name, len(pairs), block_cfg.max_pairs)
         return FeatureBlock(
             block_cfg.name, "distances", tuple(pairs), {"mode": "explicit"}
         )
@@ -252,6 +251,18 @@ def _build_distances(
         )
 
     selection_pairs = _selection_pairs(block_cfg, resolved)
+    # Guard on the expansion size before materializing any AtomPair: a large
+    # selection (e.g. 5k x 5k) would otherwise allocate millions of objects
+    # only to fail afterwards.
+    if mode == "all":
+        n_pairs = sum(
+            int(resolved[name_a].size) * int(resolved[name_b].size)
+            for name_a, name_b in selection_pairs
+        )
+    else:  # min
+        n_pairs = len(selection_pairs)
+    _guard_max_pairs(block_cfg.name, n_pairs, block_cfg.max_pairs)
+
     pairs: List[AtomPair] = []
     group_pairs: List[Tuple[Tuple[int, ...], Tuple[int, ...]]] = []
 
@@ -274,8 +285,6 @@ def _build_distances(
             group_pairs.append((tuple_a, tuple_b))
             pairs.append(AtomPair(-1, -1, "min({},{})".format(name_a, name_b)))
 
-    _guard_max_pairs(block_cfg.name, len(pairs), block_cfg.max_pairs)
-
     meta: Dict[str, Any] = {"mode": mode}
     if mode == "min":
         meta["group_pairs"] = tuple(group_pairs)
@@ -285,11 +294,16 @@ def _build_distances(
 def _residue_pairs_from_groups(
     topology: Any,
     group_pairs: Sequence[Tuple[Sequence[int], Sequence[int]]],
+    max_pairs: Optional[int] = None,
+    block_name: str = "",
+    suggestion: str = "narrow the selections or raise max_pairs",
 ) -> List[Tuple[int, int]]:
     """Map atom groups to the unique, ordered residue pairs between them.
 
     Residue pairs where both selections fall in the same residue are skipped:
-    they are internal coordinates with no inter-residue meaning.
+    they are internal coordinates with no inter-residue meaning.  When
+    ``max_pairs`` is given, the guard fires as soon as the next unique pair
+    would exceed it, so an oversized expansion is never materialized.
     """
 
     residue_pairs: List[Tuple[int, int]] = []
@@ -303,6 +317,10 @@ def _residue_pairs_from_groups(
                     continue
                 key = (residue_a, residue_b)
                 if key not in seen:
+                    if max_pairs is not None:
+                        _guard_max_pairs(
+                            block_name, len(residue_pairs) + 1, max_pairs, suggestion
+                        )
                     seen.add(key)
                     residue_pairs.append(key)
     return residue_pairs
@@ -342,11 +360,11 @@ def _build_contacts(
             AtomPair(-1, -1, "contact({},{})".format(name_a, name_b))
         )
 
-    residue_pairs = _residue_pairs_from_groups(topology, group_pairs)
-    _guard_max_pairs(
-        block_cfg.name,
-        len(residue_pairs),
-        block_cfg.max_pairs,
+    residue_pairs = _residue_pairs_from_groups(
+        topology,
+        group_pairs,
+        max_pairs=block_cfg.max_pairs,
+        block_name=block_cfg.name,
         suggestion="narrow the selections or raise max_pairs",
     )
 
@@ -553,7 +571,10 @@ def _compute_rmsd(block: FeatureBlock, traj: Any, mdtraj: Any) -> np.ndarray:
         xyz=reference_xyz[None, :, :], topology=traj.topology
     )
     values = mdtraj.rmsd(traj, reference, atom_indices=atom_indices)
-    return np.asarray(values, dtype=np.float32).reshape(-1, 1)
+    # mdtraj returns nm; every distance-like feature is reported in Angstroms.
+    return np.asarray(
+        np.asarray(values, dtype=np.float64) * _NM_TO_ANGSTROM, dtype=np.float32
+    ).reshape(-1, 1)
 
 
 _COMPUTERS = {
