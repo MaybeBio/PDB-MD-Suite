@@ -6,13 +6,15 @@ these tests exercise artifact names and shapes end to end.
 """
 
 import csv
+import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from pdb_md.msm.cli import stage_factories
 from pdb_md.msm.config import load_config
-from pdb_md.msm.errors import PreflightError
+from pdb_md.msm.errors import ConfigError, PreflightError
 from pdb_md.msm.io import TimeMeta
 
 TOY_DT_PS = 10.0
@@ -448,3 +450,155 @@ def test_macro_auto_estimates_n_macrostates_when_null(toy_run, msm_runner):
 
     memberships = np.load(run / "macro/memberships.npy")
     assert memberships.shape[1] == meta["n_macrostates"]
+
+
+# ---------------------------------------------------------------------------
+# tpt stage: macrostate flux, pathways, and mean first-passage times
+# ---------------------------------------------------------------------------
+
+
+def _write_tpt_config(root, source=0, sink=1, n_macrostates=2, name="tpt.yaml"):
+    """Write a build+macro+tpt config next to an already-featurized toy run."""
+
+    path = root / name
+    path.write_text(
+        "schema_version: 1\n"
+        "run_name: tpt_toy\n"
+        "workdir: .\n"
+        "input:\n"
+        "  topology: top.pdb\n"
+        '  trajectories: ["traj_*.xtc"]\n'
+        "features:\n"
+        "  - name: distances\n"
+        "    kind: distances\n"
+        "    mode: explicit\n"
+        "    pairs: [[0, 1], [1, 2], [2, 3], [3, 4], [0, 4]]\n"
+        "decomposition:\n"
+        "  method: tica\n"
+        "  dim: 2\n"
+        "  lag_ns: {lag}\n"
+        "cluster:\n"
+        "  method: kcenters\n"
+        "  n_microstates: 4\n"
+        "msm:\n"
+        "  lag_ns: {lag}\n"
+        "macro:\n"
+        "  method: pcca+\n"
+        "  n_macrostates: {n}\n"
+        "tpt:\n"
+        "  source: {source}\n"
+        "  sink: {sink}\n"
+        "validate:\n"
+        "  lag_grid_ns: [0.01, 0.02, 0.03]\n".format(
+            lag=TOY_LAG_NS,
+            n=int(n_macrostates),
+            source=int(source),
+            sink=int(sink),
+        )
+    )
+    return path
+
+
+@pytest.fixture
+def toy_run_through_macro(toy_run, msm_runner):
+    """A toy run whose ``build`` and ``macro`` stages have completed."""
+
+    pytest.importorskip("mdtraj")
+    pytest.importorskip("yaml")
+    pytest.importorskip("deeptime")
+    cfg = load_config(_write_tpt_config(toy_run))
+    root = msm_runner(cfg, keys=("build", "macro"))
+    return SimpleNamespace(root=root, cfg=cfg)
+
+
+def test_tpt_two_state_flux(toy_run_through_macro, msm_runner):
+    pytest.importorskip("deeptime")
+    run = toy_run_through_macro
+    root = msm_runner(run.cfg, keys=("build", "macro", "tpt"))
+
+    with open(root / "tpt/fluxes.csv", newline="") as handle:
+        header = next(csv.reader(handle))
+    assert {"from", "to", "flux"} <= set(header)
+    with open(root / "tpt/fluxes.csv", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    # One row per nonzero net-flux transition, sorted by flux descending.
+    fluxes = [float(row["flux"]) for row in rows]
+    assert fluxes == sorted(fluxes, reverse=True)
+    for row in rows:
+        assert int(row["from"]) != int(row["to"])
+        assert float(row["flux"]) > 1e-12
+
+    coarse = np.load(root / "macro/coarse_tpm.npy")
+    n_macrostates = coarse.shape[0]
+    assert n_macrostates == 2
+    mfpt = np.load(root / "tpt/mfpt.npy")
+    assert mfpt.shape == (n_macrostates, n_macrostates)
+    assert np.allclose(np.diag(mfpt), 0.0, atol=1e-9)
+
+    meta = json.loads((root / "tpt/meta.json").read_text())
+    assert meta["source"] == 0
+    assert meta["sink"] == 1
+    assert meta["n_macrostates"] == n_macrostates
+    assert meta["method"] == "tpt"
+    assert meta["backend"] == "deeptime"
+
+
+def test_tpt_pathways_probabilities_sum_to_one(toy_run_through_macro, msm_runner):
+    pytest.importorskip("deeptime")
+    run = toy_run_through_macro
+    root = msm_runner(run.cfg, keys=("build", "macro", "tpt"))
+
+    payload = json.loads((root / "tpt/pathways.json").read_text())
+    assert set(payload) >= {"paths", "total_flux"}
+    paths = payload["paths"]
+
+    probabilities = []
+    for entry in paths:
+        assert {"states", "probability", "flux"} <= set(entry)
+        states = entry["states"]
+        assert len(states) >= 2
+        assert states[0] == 0
+        assert states[-1] == 1
+        assert 0.0 <= entry["probability"] <= 1.0
+        probabilities.append(entry["probability"])
+
+    if payload["total_flux"] == 0 or not paths:
+        # The file structure still has to be complete; there is nothing to
+        # normalize.
+        assert probabilities == [] or np.allclose(probabilities, 0.0)
+    else:
+        assert np.isclose(sum(probabilities), 1.0, atol=1e-8)
+
+
+def test_tpt_rejects_out_of_range_source(toy_run):
+    pytest.importorskip("mdtraj")
+    pytest.importorskip("yaml")
+    pytest.importorskip("deeptime")
+
+    # The config loader already rejects an out-of-range source.
+    bad_config = _write_tpt_config(
+        toy_run, source=99, name="bad_tpt.yaml"
+    )
+    with pytest.raises(ConfigError):
+        load_config(bad_config)
+
+    # And the stage itself is defensive even if a bad config is constructed
+    # programmatically (bypassing the loader).
+    import dataclasses
+
+    from pdb_md.msm.backends import get_backend
+    from pdb_md.msm.config import TptConfig
+    from pdb_md.msm.plan import StageContext
+    from pdb_md.msm.stages.tpt import TptStage
+
+    good = load_config(_write_tpt_config(toy_run, name="good_tpt.yaml"))
+    cfg = dataclasses.replace(good, tpt=TptConfig(source=99, sink=1))
+    ctx = StageContext(
+        cfg=cfg,
+        root=toy_run,
+        state=None,
+        log_dir=toy_run / "logs",
+        backend=get_backend(cfg),
+    )
+    with pytest.raises(ConfigError):
+        TptStage(cfg).run(ctx)
