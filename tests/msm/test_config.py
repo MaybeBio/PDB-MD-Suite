@@ -16,6 +16,7 @@ def write_minimal_yaml(
     stride=1,
     tpt=None,
     macro=None,
+    omit_macro=False,
     extra_top=None,
     **section_overrides,
 ):
@@ -76,6 +77,8 @@ def write_minimal_yaml(
 
     if macro is not None:
         data["macro"].update(macro)
+    if omit_macro:
+        data.pop("macro", None)
     if tpt is not None:
         data["tpt"] = dict(tpt)
     if extra_top is not None:
@@ -105,6 +108,16 @@ def test_tpt_requires_explicit_macrostate_count(tmp_path):
     )
     with pytest.raises(ConfigError, match="n_macrostates"):
         load_config(cfg)
+
+
+def test_tpt_defaults_macrostate_count_when_macro_section_omitted(tmp_path):
+    cfg = write_minimal_yaml(
+        tmp_path,
+        tpt={"source": 0, "sink": 6},
+        omit_macro=True,
+    )
+    loaded = load_config(cfg)
+    assert loaded.macro.n_macrostates == 7
 
 
 def test_unknown_key_is_collected_with_others(tmp_path):

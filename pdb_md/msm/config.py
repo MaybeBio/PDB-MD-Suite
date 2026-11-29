@@ -1,8 +1,8 @@
 """Run configuration model, YAML loading, and validation for ``pdb-md msm``.
 
 The single :class:`MsmRunConfig` object produced here is consumed by every MSM
-stage.  Relative paths are resolved against the directory holding ``msm.yaml``
-(joined with ``workdir``); the resulting :attr:`MsmRunConfig.root` is
+stage.  Relative paths are resolved against ``workdir``, which defaults to the
+directory holding ``msm.yaml``; the resulting :attr:`MsmRunConfig.root` is
 ``Path.resolve``-d.
 
 Validation never stops at the first problem: every error found across the
@@ -183,7 +183,7 @@ class ValidateConfig:
 @dataclass(frozen=True)
 class MacroConfig:
     method: str = "pcca+"
-    n_macrostates: Optional[int] = None
+    n_macrostates: Optional[int] = 7
 
 
 @dataclass(frozen=True)
@@ -669,12 +669,19 @@ def _parse_validate(raw: Any, errors: List[str]) -> ValidateConfig:
 def _parse_macro(raw: Any, errors: List[str]) -> MacroConfig:
     m = _as_mapping(raw, "macro", errors)
     _unknown_keys(m, frozenset({"method", "n_macrostates"}), "macro", errors)
-    method = _as_str(m.get("method", "pcca+"), "macro.method", errors, default="pcca+")
+    defaults = MacroConfig()
+    method = _as_str(
+        m.get("method", defaults.method), "macro.method", errors, default=defaults.method
+    )
     _check_enum(method, _MACRO_METHODS, "macro.method", errors)
     return MacroConfig(
         method=method,
+        # Absent -> schema default; an explicit ``null`` stays None so TPT can
+        # still reject it when ``macro.n_macrostates`` was intentionally unset.
         n_macrostates=_optional_int(
-            m.get("n_macrostates"), "macro.n_macrostates", errors
+            m.get("n_macrostates", defaults.n_macrostates),
+            "macro.n_macrostates",
+            errors,
         ),
     )
 
