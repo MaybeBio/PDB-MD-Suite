@@ -5,9 +5,13 @@ Nothing imported here may require the optional engines, so
 ``pdb-md msm --help`` works on a bare install.
 """
 
+from pathlib import Path
+
 import typer
 
+from .config import write_template
 from .deps import check_engine
+from .errors import MsmError
 
 msm_app = typer.Typer(
     no_args_is_help=True,
@@ -17,6 +21,27 @@ msm_app = typer.Typer(
 #: Engines reported by ``doctor``; the first two are required.
 _ENGINES = ("deeptime", "mdtraj", "matplotlib", "pyemma", "msmbuilder")
 _REQUIRED = ("mdtraj", "deeptime")
+
+
+@msm_app.command("init")
+def init_cmd(
+    output: Path = typer.Option("msm.yaml", "--output", "-o", help="Path to write."),
+    template: bool = typer.Option(
+        False, "--template", help="Write the template with defaults, no prompts."
+    ),
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing file."),
+):
+    """Generate an ``msm.yaml`` template."""
+
+    try:
+        # Task 2 writes the packaged template directly; an interactive wizard
+        # can be added later without changing these options.
+        write_template(output, force=force)
+        typer.echo("Wrote {}".format(output))
+        typer.echo("Next: pdb-md msm doctor {}".format(output))
+    except MsmError as exc:
+        typer.echo(exc.render(), err=True)
+        raise typer.Exit(exc.exit_code)
 
 
 @msm_app.command("doctor")
