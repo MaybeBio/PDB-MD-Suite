@@ -241,7 +241,9 @@ class DeeptimeBackend:
             )
             counts = _dense(count_model.count_matrix)
             tpm = np.asarray(model.transition_matrix, dtype=float)
-            eigenvalues = np.asarray(model.eigenvalues(), dtype=float)
+            # Non-reversible MSMs can expose complex eigenvalues with a
+            # numerically negligible imaginary part; keep only the real part.
+            eigenvalues = np.real(np.asarray(model.eigenvalues()))
         except BackendError:
             raise
         except Exception as exc:
@@ -311,10 +313,13 @@ class DeeptimeBackend:
     ) -> Dict[str, Any]:
         """Run a Chapman-Kolmogorov test and return its curves.
 
-        ``ck_lags`` are multiples of ``lag_frames``.  The returned dict has
+        ``ck_lags`` are multiples of ``lag_frames``.  With
+        ``include_lag0=True`` the result has ``len(ck_lags) + 1`` lag rows: the
+        leading row is the identity / lag-zero reference.  The returned dict has
         ``lagtimes`` (frames), ``estimates`` and ``predictions`` of shape
-        ``(n_lags, n_states, n_states)``, plus ``errors`` = ``|estimates -
-        predictions|``.
+        ``(len(ck_lags) + 1, n_states, n_states)``, plus ``errors`` =
+        ``|estimates - predictions|``.  All three arrays are real: deeptime can
+        carry negligible imaginary parts, which are discarded explicitly.
         """
 
         _require_deeptime()
@@ -350,8 +355,8 @@ class DeeptimeBackend:
                 models, n_metastable_sets=n_states, include_lag0=True
             )
             lagtimes = np.asarray(result.lagtimes, dtype=int)
-            estimates = np.asarray(result.estimates, dtype=float)
-            predictions = np.asarray(result.predictions, dtype=float)
+            estimates = np.real(np.asarray(result.estimates))
+            predictions = np.real(np.asarray(result.predictions))
         except BackendError:
             raise
         except Exception as exc:
@@ -497,6 +502,7 @@ class DeeptimeBackend:
         folds: int,
         score_dim: int,
         seed: int,
+        train_fraction: float = 0.5,
     ) -> Dict[str, Any]:
         """Return a held-out eigenvalue score summary.
 
@@ -509,14 +515,17 @@ class DeeptimeBackend:
         in MSMBuilder's convention).  The exact definition is documented by the
         methodology task.
 
-        Two splitting modes are used:
+        ``train_fraction`` controls the train/test split:
 
         * ``mode="trajectory"`` with two or more trajectories: each fold
           randomly permutes the trajectory indices ``seed``-deterministically
-          and splits them roughly in half into a train and a test set.
-        * ``mode="block"`` with a single trajectory: the frame axis is cut into
-          ``folds`` contiguous blocks and each block is used once as the test
-          set, with all remaining blocks as training data.
+          and assigns ``round(train_fraction * n_trajectories)`` of them to the
+          train set, the rest to the test set.  Both sides must be non-empty;
+          otherwise :class:`BackendError` is raised.
+        * ``mode="block"`` with a single trajectory: the frame axis is cut at
+          ``round(train_fraction * n_frames)``.  The frames before the cut form
+          the contiguous training set; the frames after it are split into
+          ``folds`` contiguous test blocks, each used once as the held-out set.
 
         Returns ``{"scores": [...], "mean": float, "std": float, "mode": str}``.
         """
@@ -526,12 +535,19 @@ class DeeptimeBackend:
         lag_frames = int(lag_frames)
         folds = int(folds)
         score_dim = int(score_dim)
+        train_fraction = float(train_fraction)
         if lag_frames < 1:
             raise BackendError("lag_frames must be >= 1 (got {})".format(lag_frames))
         if folds < 1:
             raise BackendError("folds must be >= 1 (got {})".format(folds))
         if score_dim < 1:
             raise BackendError("score_dim must be >= 1 (got {})".format(score_dim))
+        if not 0.0 < train_fraction < 1.0:
+            raise BackendError(
+                "train_fraction must satisfy 0 < train_fraction < 1 (got {})".format(
+                    train_fraction
+                )
+            )
 
         n_states = max(int(np.max(trajectory)) for trajectory in trajectories) + 1
         rng = np.random.default_rng(int(seed))
@@ -539,9 +555,15 @@ class DeeptimeBackend:
 
         if len(trajectories) >= 2:
             mode = "trajectory"
-            n_train = max(1, len(trajectories) // 2)
+            n_trajectories = len(trajectories)
+            n_train = int(np.rint(train_fraction * n_trajectories))
+            if n_train < 1 or n_train >= n_trajectories:
+                raise BackendError(
+                    "train_fraction={} leaves an empty train or test split for "
+                    "{} trajectories".format(train_fraction, n_trajectories)
+                )
             for _ in range(folds):
-                permutation = rng.permutation(len(trajectories))
+                permutation = rng.permutation(n_trajectories)
                 train = [trajectories[i] for i in permutation[:n_train]]
                 test = [trajectories[i] for i in permutation[n_train:]]
                 scores.append(
@@ -551,33 +573,26 @@ class DeeptimeBackend:
                 )
         else:
             mode = "block"
-            if folds < 2:
-                raise BackendError(
-                    "a single trajectory needs folds >= 2 for a held-out split "
-                    "(got {})".format(folds)
-                )
             trajectory = trajectories[0]
-            if trajectory.size < folds:
+            cut = int(np.rint(train_fraction * trajectory.size))
+            if cut < 1 or cut >= trajectory.size:
                 raise BackendError(
-                    "trajectory has {} frames, too few for {} blocks".format(
-                        trajectory.size, folds
+                    "train_fraction={} leaves an empty train or test split for a "
+                    "trajectory of {} frames".format(
+                        train_fraction, trajectory.size
                     )
                 )
-            bounds = np.linspace(0, trajectory.size, folds + 1, dtype=int)
-            for fold in range(folds):
-                start, stop = int(bounds[fold]), int(bounds[fold + 1])
-                test = [trajectory[start:stop]]
-                train = [
-                    block
-                    for block in (trajectory[:start], trajectory[stop:])
-                    if block.size
-                ]
-                if not train or not test[0].size:
-                    scores.append(float("nan"))
-                    continue
+            train = [trajectory[:cut]]
+            test_portion = trajectory[cut:]
+            if test_portion.size < folds:
+                raise BackendError(
+                    "the held-out portion has {} frames, too few for {} test "
+                    "blocks".format(test_portion.size, folds)
+                )
+            for block in np.array_split(test_portion, folds):
                 scores.append(
                     self._held_out_score(
-                        train, test, lag_frames, n_states, score_dim
+                        train, [block], lag_frames, n_states, score_dim
                     )
                 )
 
@@ -616,7 +631,7 @@ class DeeptimeBackend:
             build(train)  # train MSM shares the state space; not used for scoring
             test_model = build(test)
             eigenvalues = np.sort(
-                np.asarray(test_model.eigenvalues(), dtype=float)
+                np.real(np.asarray(test_model.eigenvalues()))
             )[::-1]
         except Exception:
             return float("nan")

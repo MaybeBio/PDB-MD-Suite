@@ -61,6 +61,37 @@ def test_transition_model_fields_are_arrays():
     assert tm.lag_frames == 1
 
 
+def test_msm_non_reversible_eigenvalues_are_real():
+    pytest.importorskip("deeptime")
+    be = DeeptimeBackend()
+    tm = be.msm([_chain_dtraj()], lag_frames=1, reversible=False)
+    assert np.isrealobj(tm.eigenvalues)
+
+
+# ---------------------------------------------------------------------------
+# Chapman-Kolmogorov
+# ---------------------------------------------------------------------------
+
+
+def test_ck_returns_lag_zero_prefixed_curves():
+    pytest.importorskip("deeptime")
+    be = DeeptimeBackend()
+    ck_lags = [1, 2, 3]
+    result = be.ck([_chain_dtraj()], lag_frames=1, ck_lags=ck_lags, n_states=2)
+    assert set(result) == {"lagtimes", "estimates", "predictions", "errors"}
+    # include_lag0=True prefixes the estimate/prediction rows with lag zero.
+    expected_rows = len(ck_lags) + 1
+    for key in ("estimates", "predictions", "errors"):
+        assert result[key].shape == (expected_rows, 2, 2)
+        assert np.isrealobj(result[key])
+    assert result["lagtimes"].shape == (expected_rows,)
+    assert result["lagtimes"][0] == 0
+    assert np.allclose(
+        result["errors"],
+        np.abs(result["estimates"] - result["predictions"]),
+    )
+
+
 # ---------------------------------------------------------------------------
 # tICA
 # ---------------------------------------------------------------------------
@@ -200,6 +231,52 @@ def test_gmrq_single_trajectory_uses_block_split():
     result = be.gmrq([_chain_dtraj()], lag_frames=1, folds=3, score_dim=3, seed=0)
     assert result["mode"] == "block"
     assert len(result["scores"]) == 3
+
+
+def test_gmrq_honours_non_default_train_fraction():
+    pytest.importorskip("deeptime")
+    be = DeeptimeBackend()
+    dtrajs = [_chain_dtraj(seed=seed) for seed in range(4)]
+    result = be.gmrq(
+        dtrajs,
+        lag_frames=1,
+        folds=2,
+        score_dim=3,
+        seed=0,
+        train_fraction=0.75,
+    )
+    assert result["mode"] == "trajectory"
+    assert len(result["scores"]) == 2
+    assert np.isfinite(result["mean"])
+
+
+def test_gmrq_rejects_train_fraction_that_empties_a_split():
+    pytest.importorskip("deeptime")
+    be = DeeptimeBackend()
+    with pytest.raises(BackendError, match="train_fraction"):
+        be.gmrq(
+            [_chain_dtraj(), _chain_dtraj()],
+            lag_frames=1,
+            folds=2,
+            score_dim=2,
+            seed=0,
+            train_fraction=0.9,
+        )
+
+
+@pytest.mark.parametrize("fraction", [0.0, 1.0, -0.1, 1.5])
+def test_gmrq_validates_train_fraction_range(fraction):
+    pytest.importorskip("deeptime")
+    be = DeeptimeBackend()
+    with pytest.raises(BackendError, match="train_fraction"):
+        be.gmrq(
+            [_chain_dtraj()],
+            lag_frames=1,
+            folds=2,
+            score_dim=2,
+            seed=0,
+            train_fraction=fraction,
+        )
 
 
 # ---------------------------------------------------------------------------

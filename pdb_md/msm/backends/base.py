@@ -102,6 +102,7 @@ class Backend(Protocol):
         folds: int,
         score_dim: int,
         seed: int,
+        train_fraction: float = 0.5,
     ) -> Dict[str, Any]:
         """Return a held-out eigenvalue score summary (GMRQ approximation)."""
         ...
