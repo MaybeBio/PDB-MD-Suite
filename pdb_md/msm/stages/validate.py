@@ -25,9 +25,16 @@ Artifacts
   plus the criteria used.
 * ``validate/ck.csv`` -- Chapman-Kolmogorov curves at the recommended point,
   one row per macrostate pair per lag multiple (the lag-zero row is skipped).
-  When ``validate.bootstrap > 0`` and there are at least two trajectories, the
-  transition probabilities are bootstrapped over trajectories and the
-  2.5/97.5 percentiles fill ``ci_low``/``ci_high``; otherwise both are NaN.
+  ``lag_multiple`` is derived from the backend's ``lagtimes`` divided by the
+  base lag, so non-consecutive ``validate.ck_lags`` keep their configured
+  values.  ``msm_prob`` is the base-model prediction (deeptime
+  ``predictions``) and ``md_prob`` the per-lag data estimate (deeptime
+  ``estimates``).  When ``validate.bootstrap > 0`` and there are at least two
+  trajectories, the transition probabilities are bootstrapped over
+  trajectories and the 2.5/97.5 percentiles fill ``ci_low``/``ci_high``;
+  otherwise both are NaN.  How many metastable sets were actually used (the
+  configured count can exceed the connected state count) is recorded in
+  ``selection.json`` under ``criteria.ck``.
 
 A grid point that cannot be discretized (for example ``n_microstates`` larger
 than the number of frames) is skipped instead of aborting the whole
@@ -196,6 +203,12 @@ class ValidateStage:
         dt_ns = float(time_meta.dt_ps_effective) / 1000.0
 
         records: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, Any]] = []
+        n_grid_configured = (
+            len(cfg.validate.dim_grid)
+            * len(cfg.validate.microstate_grid)
+            * len(cfg.validate.lag_grid_ns)
+        )
 
         for dim in cfg.validate.dim_grid:
             for n_microstates in cfg.validate.microstate_grid:
@@ -211,9 +224,17 @@ class ValidateStage:
                             int(n_microstates),
                             lag_frames,
                         )
-                    except MsmError:
+                    except MsmError as exc:
                         # This grid point cannot be discretized (e.g. more
-                        # microstates than frames); skip it, not the whole run.
+                        # microstates than frames); record it and continue.
+                        skipped.append(
+                            {
+                                "dim": int(dim),
+                                "n_microstates": int(n_microstates),
+                                "lag_ns": float(lag_ns),
+                                "reason": str(exc),
+                            }
+                        )
                         continue
 
                     timescales = self._timescales(
@@ -248,14 +269,22 @@ class ValidateStage:
 
         self._write_its_grid(validate_root / "its_grid.csv", records)
         self._write_gmrq(validate_root / "gmrq.csv", records)
-        self._write_selection(validate_root / "selection.json", cfg, records, best)
-        self._write_ck(
+        ck_info = self._write_ck(
             validate_root / "ck.csv",
             backend,
             cfg,
             features_per_traj,
             frames_per_traj,
             best,
+        )
+        self._write_selection(
+            validate_root / "selection.json",
+            cfg,
+            records,
+            best,
+            ck_info,
+            skipped,
+            n_grid_configured,
         )
 
     # -- per-point measurements -------------------------------------------
@@ -387,6 +416,9 @@ class ValidateStage:
         cfg: MsmRunConfig,
         records: Sequence[Dict[str, Any]],
         best: Dict[str, Any],
+        ck_info: Dict[str, Any],
+        skipped: Sequence[Dict[str, Any]],
+        n_grid_configured: int,
     ) -> None:
         timescale = (
             float(best["timescales"][0])
@@ -407,7 +439,11 @@ class ValidateStage:
                     "smallest_n_microstates",
                     "smallest_lag_ns",
                 ],
+                "n_grid_configured": int(n_grid_configured),
+                "n_grid_evaluated": len(records),
                 "n_grid_points": len(records),
+                "skipped_points": list(skipped),
+                "ck": dict(ck_info),
                 "median_gmrq": float(best["median_gmrq"]),
                 "timescale_ns_1": timescale,
                 "gmrq_folds": int(cfg.validate.gmrq_folds),
@@ -424,7 +460,16 @@ class ValidateStage:
         features_per_traj: List[np.ndarray],
         frames_per_traj: Sequence[int],
         best: Dict[str, Any],
-    ) -> None:
+    ) -> Dict[str, Any]:
+        """Write ``ck.csv`` and return the metastable-set bookkeeping.
+
+        The returned mapping has ``requested_n_metastable``,
+        ``used_n_metastable`` and a ``status`` of ``"ok"`` (the requested count
+        was used), ``"reduced"`` (a smaller feasible count was used) or
+        ``"insufficient_states"`` (no C-K test with at least two sets is
+        possible; the CSV holds only its header).
+        """
+
         header = [
             "macrostate_i",
             "macrostate_j",
@@ -434,14 +479,21 @@ class ValidateStage:
             "ci_low",
             "ci_high",
         ]
+        n_microstates = int(best["n_microstates"])
+        requested = int(cfg.macro.n_macrostates or min(10, n_microstates))
+        info: Dict[str, Any] = {
+            "requested_n_metastable": requested,
+            "used_n_metastable": 0,
+            "status": "insufficient_states",
+        }
+
         ck_lags = [int(multiple) for multiple in cfg.validate.ck_lags]
         if not ck_lags:
             _write_csv(path, header, [])
-            return
+            return info
 
         lag_frames = int(best["lag_frames"])
         dim = int(best["dim"])
-        n_microstates = int(best["n_microstates"])
         remapped, state_map = _discretize(
             backend,
             cfg,
@@ -453,13 +505,12 @@ class ValidateStage:
         )
         n_connected = int(state_map.size)
 
-        requested = cfg.macro.n_macrostates or min(10, n_microstates)
         # PCCA needs at least two sets and cannot exceed the number of states
         # in the connected set.  Degenerate spectra can also fail at a larger
         # set count, so step down until one succeeds.
         ck_result = None
         n_metastable = 0
-        for candidate in range(min(int(requested), n_connected), 1, -1):
+        for candidate in range(min(requested, n_connected), 1, -1):
             try:
                 ck_result = backend.ck(
                     remapped, lag_frames, ck_lags, candidate
@@ -471,10 +522,19 @@ class ValidateStage:
 
         if ck_result is None:
             _write_csv(path, header, [])
-            return
+            return info
 
+        info["used_n_metastable"] = n_metastable
+        info["status"] = "ok" if n_metastable == requested else "reduced"
+
+        # deeptime names the base-model prediction ``predictions`` and the
+        # per-lag estimate from the data ``estimates``: ``msm_prob`` is the
+        # former, ``md_prob`` the latter.
         estimates = np.real(np.asarray(ck_result["estimates"], dtype=float))
         predictions = np.real(np.asarray(ck_result["predictions"], dtype=float))
+        lagtimes = np.asarray(
+            ck_result.get("lagtimes", np.arange(estimates.shape[0])), dtype=int
+        )
         # Row 0 is the lag-zero identity reference; skip it.
         n_lag_rows = max(0, int(estimates.shape[0]) - 1)
 
@@ -496,20 +556,28 @@ class ValidateStage:
 
         rows: List[List[Any]] = []
         for row in range(1, n_lag_rows + 1):
+            # ``lagtimes`` is in frames and sorted by the backend, so dividing
+            # by the base lag recovers the configured multiple (not the loop
+            # index).  Fall back to the index if lagtimes is unavailable.
+            if row < lagtimes.size and lag_frames >= 1:
+                lag_multiple = int(lagtimes[row] // lag_frames)
+            else:  # pragma: no cover - backends always return lagtimes
+                lag_multiple = row
             for i in range(estimates.shape[1]):
                 for j in range(estimates.shape[2]):
                     rows.append(
                         [
                             i,
                             j,
-                            row,
-                            float(estimates[row, i, j]),
+                            lag_multiple,
                             float(predictions[row, i, j]),
+                            float(estimates[row, i, j]),
                             float(ci_low[row, i, j]),
                             float(ci_high[row, i, j]),
                         ]
                     )
         _write_csv(path, header, rows)
+        return info
 
     def _bootstrap_ck(
         self,
@@ -524,7 +592,12 @@ class ValidateStage:
         n_metastable: int,
         shape: Tuple[int, ...],
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Resample trajectories and return 2.5/97.5 percentile CK curves."""
+        """Resample trajectories and return 2.5/97.5 percentile CK curves.
+
+        The percentiles describe the per-lag data estimate (deeptime
+        ``estimates`` / ``md_prob``): resampling trajectories perturbs the
+        empirical curve, whereas the base-model prediction is held fixed.
+        """
 
         rng = np.random.default_rng(int(cfg.seed))
         n_trajectories = len(features_per_traj)
@@ -619,4 +692,21 @@ class ValidateStage:
                 "validate recommended lag_ns {} is not in validate.lag_grid_ns".format(
                     lag_ns
                 )
+            )
+
+        # A header-only ck.csv is legitimate only when no C-K test with at
+        # least two metastable sets was possible; anything else is a bug.
+        criteria = payload.get("criteria")
+        ck_status = None
+        if isinstance(criteria, dict):
+            ck_info = criteria.get("ck")
+            if isinstance(ck_info, dict):
+                ck_status = ck_info.get("status")
+
+        with open(validate_root / "ck.csv", newline="") as handle:
+            ck_rows = list(csv.reader(handle))
+        if len(ck_rows) <= 1 and ck_status != "insufficient_states":
+            raise PreflightError(
+                "validate ck.csv has no data rows but criteria.ck.status is "
+                "{!r}; expected 'insufficient_states'".format(ck_status)
             )
