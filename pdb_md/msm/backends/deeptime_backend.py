@@ -421,6 +421,27 @@ class DeeptimeBackend:
             raise BackendError("deeptime PCCA+ failed: {}".format(exc)) from exc
         return memberships
 
+    # -- stationary distribution ------------------------------------------
+
+    def stationary_distribution(self, tpm: np.ndarray) -> np.ndarray:
+        """Return the stationary distribution of ``tpm``, cast to real."""
+
+        _require_deeptime()
+        from deeptime.markov.tools.analysis import (
+            stationary_distribution as deeptime_stationary,
+        )
+
+        matrix = _validated_square(tpm, "tpm")
+        try:
+            pi = deeptime_stationary(matrix)
+        except BackendError:
+            raise
+        except Exception as exc:
+            raise BackendError(
+                "deeptime stationary distribution failed: {}".format(exc)
+            ) from exc
+        return np.real(np.asarray(pi, dtype=float))
+
     # -- transition path theory -------------------------------------------
 
     def tpt(

@@ -93,6 +93,10 @@ class Backend(Protocol):
         """Return PCCA+ memberships of shape ``(n_states, n_macrostates)``."""
         ...
 
+    def stationary_distribution(self, tpm: np.ndarray) -> np.ndarray:
+        """Return the stationary distribution of ``tpm`` (a real vector)."""
+        ...
+
     def tpt(
         self, coarse_tpm: np.ndarray, source: int, sink: int
     ) -> Dict[str, Any]:

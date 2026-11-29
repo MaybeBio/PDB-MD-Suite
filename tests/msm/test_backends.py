@@ -178,6 +178,16 @@ def test_pcca_memberships_rows_sum_to_one():
     assert np.allclose(memberships.sum(axis=1), 1.0)
 
 
+def test_stationary_distribution_is_real_and_sums_to_one():
+    pytest.importorskip("deeptime")
+    be = DeeptimeBackend()
+    pi = be.stationary_distribution(THREE_STATE_TPM)
+    assert pi.shape == (3,)
+    assert np.isrealobj(pi)
+    assert np.isclose(pi.sum(), 1.0)
+    assert np.allclose(pi @ THREE_STATE_TPM, pi)
+
+
 # ---------------------------------------------------------------------------
 # TPT
 # ---------------------------------------------------------------------------

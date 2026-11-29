@@ -47,6 +47,7 @@ def stage_factories() -> Dict[str, StageFactory]:
     from .stages.build import BuildStage
     from .stages.cluster import ClusterStage
     from .stages.featurize import FeaturizeStage
+    from .stages.macro import MacroStage
     from .stages.tica import TicaStage
     from .stages.validate import ValidateStage
 
@@ -56,6 +57,7 @@ def stage_factories() -> Dict[str, StageFactory]:
         "cluster": ClusterStage,
         "build": BuildStage,
         "validate": ValidateStage,
+        "macro": MacroStage,
     }
 
 

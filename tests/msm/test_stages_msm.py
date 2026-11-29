@@ -349,3 +349,102 @@ def test_build_connectivity_error_raises(toy_run, msm_runner):
     message = str(excinfo.value)
     assert "dropped" in message.lower()
     assert "2" in message and "3" in message
+
+
+# ---------------------------------------------------------------------------
+# macro stage: PCCA+ coarse-graining
+# ---------------------------------------------------------------------------
+
+
+def _macro_config(root, n_macrostates=2):
+    """Write a build+macro config next to an already-featurized toy run."""
+
+    path = root / "macro.yaml"
+    path.write_text(
+        "schema_version: 1\n"
+        "run_name: macro_toy\n"
+        "workdir: .\n"
+        "input:\n"
+        "  topology: top.pdb\n"
+        '  trajectories: ["traj_*.xtc"]\n'
+        "features:\n"
+        "  - name: distances\n"
+        "    kind: distances\n"
+        "    mode: explicit\n"
+        "    pairs: [[0, 1], [1, 2], [2, 3], [3, 4], [0, 4]]\n"
+        "decomposition:\n"
+        "  method: tica\n"
+        "  dim: 2\n"
+        "  lag_ns: {lag}\n"
+        "cluster:\n"
+        "  method: kcenters\n"
+        "  n_microstates: 4\n"
+        "msm:\n"
+        "  lag_ns: {lag}\n"
+        "macro:\n"
+        "  method: pcca+\n"
+        "  n_macrostates: {n}\n"
+        "validate:\n"
+        "  lag_grid_ns: [0.01, 0.02, 0.03]\n".format(
+            lag=TOY_LAG_NS,
+            n="null" if n_macrostates is None else int(n_macrostates),
+        )
+    )
+    return load_config(path)
+
+
+def test_macro_memberships_and_stationary(toy_run, msm_runner):
+    pytest.importorskip("deeptime")
+    cfg = _macro_config(toy_run, n_macrostates=2)
+    run = msm_runner(cfg, keys=("build", "macro"))
+
+    tpm = np.load(run / "msm/tpm.npy")
+    memberships = np.load(run / "macro/memberships.npy")
+    assert memberships.shape == (tpm.shape[0], 2)
+    assert np.allclose(memberships.sum(axis=1), 1.0, atol=1e-8)
+
+    stationary = np.load(run / "macro/stationary.npy")
+    assert stationary.shape == (2,)
+    assert np.isclose(stationary.sum(), 1.0, atol=1e-8)
+
+
+def test_macro_coarse_tpm_is_row_stochastic(toy_run, msm_runner):
+    pytest.importorskip("deeptime")
+    cfg = _macro_config(toy_run, n_macrostates=2)
+    run = msm_runner(cfg, keys=("build", "macro"))
+
+    coarse = np.load(run / "macro/coarse_tpm.npy")
+    assert coarse.shape == (2, 2)
+    assert np.allclose(coarse.sum(axis=1), 1.0, atol=1e-8)
+
+
+def test_macro_stationary_coarse_matches_pi_times_memberships(toy_run, msm_runner):
+    pytest.importorskip("deeptime")
+    from pdb_md.msm.backends import get_backend
+
+    cfg = _macro_config(toy_run, n_macrostates=2)
+    run = msm_runner(cfg, keys=("build", "macro"))
+
+    tpm = np.load(run / "msm/tpm.npy")
+    memberships = np.load(run / "macro/memberships.npy")
+    stationary = np.load(run / "macro/stationary.npy")
+
+    pi = get_backend(cfg).stationary_distribution(tpm)
+    assert np.isclose(pi.sum(), 1.0, atol=1e-8)
+    assert np.allclose(stationary, pi @ memberships, atol=1e-8)
+
+
+def test_macro_auto_estimates_n_macrostates_when_null(toy_run, msm_runner):
+    import json
+
+    pytest.importorskip("deeptime")
+    cfg = _macro_config(toy_run, n_macrostates=None)
+    run = msm_runner(cfg, keys=("build", "macro"))
+
+    meta = json.loads((run / "macro/meta.json").read_text())
+    assert meta["auto_estimated"] is True
+    assert meta["requested_n_macrostates"] is None
+    assert 2 <= meta["n_macrostates"] <= min(10, meta["n_states"])
+
+    memberships = np.load(run / "macro/memberships.npy")
+    assert memberships.shape[1] == meta["n_macrostates"]
