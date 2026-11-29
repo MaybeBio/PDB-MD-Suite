@@ -34,3 +34,43 @@ def test_doctor_lists_every_engine():
     assert r.returncode in (0, 1)
     for engine in ENGINES:
         assert engine in r.stdout
+
+
+def _minimal_config(tmp_path):
+    from pdb_md.msm.config import write_template
+
+    path = tmp_path / "msm.yaml"
+    write_template(path)
+    return path
+
+
+def test_run_dry_run_prints_plan_and_writes_nothing(tmp_path):
+    config = _minimal_config(tmp_path)
+    r = _run("msm", "run", str(config), "--dry-run")
+    assert r.returncode == 0, r.stderr
+    for stage in (
+        "featurize",
+        "tica",
+        "cluster",
+        "build",
+        "validate",
+        "macro",
+        "tpt",
+        "report",
+    ):
+        assert stage in r.stdout
+    assert not (tmp_path / "state.json").exists()
+    assert not (tmp_path / "logs").exists()
+
+
+def test_run_without_registered_stages_errors(tmp_path):
+    config = _minimal_config(tmp_path)
+    r = _run("msm", "run", str(config))
+    assert r.returncode == 2
+    assert "no stages registered" in r.stderr
+
+
+def test_status_without_state_says_no_run_state(tmp_path):
+    r = _run("msm", "status", str(tmp_path))
+    assert r.returncode == 0
+    assert "no run state" in r.stdout
