@@ -116,6 +116,7 @@ class DeeptimeBackend:
     """MSM algorithms backed by deeptime."""
 
     name = "deeptime"
+    mode = "in-process"
 
     def __init__(self) -> None:
         self.version = _version()

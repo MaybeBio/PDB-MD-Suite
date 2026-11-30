@@ -5,14 +5,29 @@ the test (never at module scope), so ``tests/msm`` still collects on a core
 install without the optional ``msm`` extra.
 """
 
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from pdb_md.msm.backends import DeeptimeBackend, get_backend
+from pdb_md.msm.backends import (
+    DeeptimeBackend,
+    MSMBuilderBackend,
+    PyEMMABackend,
+    SubprocessBackend,
+    get_backend,
+)
 from pdb_md.msm.backends.base import TransitionModel
 from pdb_md.msm.errors import BackendError
+
+#: Repository root so the worker subprocess can import ``pdb_md`` without the
+#: package being installed in the target interpreter.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 #: A well-behaved, non-degenerate three-state transition matrix.
@@ -310,15 +325,41 @@ def test_get_backend_rejects_unknown_engine():
         get_backend(_cfg("bogus"))
 
 
-def test_get_backend_rejects_python_subprocess_request():
-    with pytest.raises(BackendError, match="subprocess|later task"):
-        get_backend(_cfg("deeptime", python="/usr/bin/python3"))
+def test_get_backend_rejects_unknown_engine_with_python():
+    with pytest.raises(BackendError, match="engine"):
+        get_backend(_cfg("bogus", python=sys.executable))
+
+
+def test_subprocess_backend_selected_when_python_given():
+    be = get_backend(_cfg("deeptime", python=sys.executable))
+    assert isinstance(be, SubprocessBackend)
+    assert be.name == "deeptime"
+    assert be.mode == "subprocess"
 
 
 @pytest.mark.parametrize("name", ["pyemma", "msmbuilder"])
-def test_get_backend_reports_later_task_for_future_engines(name):
-    with pytest.raises(BackendError, match="later task"):
+def test_get_backend_missing_optional_engine_reports_install_hint(
+    monkeypatch, name
+):
+    import pdb_md.msm.backends as backends
+
+    monkeypatch.setattr(backends, "_library_available", lambda module: False)
+    with pytest.raises(BackendError) as excinfo:
         get_backend(_cfg(name))
+    assert name in str(excinfo.value)
+    assert excinfo.value.hint is not None
+    assert name in excinfo.value.hint
+
+
+def test_get_backend_pyemma_missing_reports_install_hint(monkeypatch):
+    import pdb_md.msm.backends as backends
+
+    monkeypatch.setattr(backends, "_library_available", lambda module: False)
+    with pytest.raises(BackendError) as excinfo:
+        get_backend(_cfg("pyemma"))
+    assert "pyemma" in str(excinfo.value)
+    assert excinfo.value.hint is not None
+    assert "pyemma" in excinfo.value.hint
 
 
 def test_get_backend_missing_deeptime_reports_install_hint(monkeypatch):
@@ -329,3 +370,153 @@ def test_get_backend_missing_deeptime_reports_install_hint(monkeypatch):
         get_backend(_cfg("deeptime"))
     assert excinfo.value.hint is not None
     assert "pdb-md[msm]" in excinfo.value.hint
+
+
+# ---------------------------------------------------------------------------
+# Subprocess worker / backend
+# ---------------------------------------------------------------------------
+
+
+def _worker_run(job, inputs, job_dir):
+    """Run the worker in a subprocess, writing ``inputs`` as ``in_N.npy``.
+
+    Returns ``(completed_process, out_dir)``.  ``PYTHONPATH`` is pointed at the
+    repository root so the target interpreter does not need ``pdb-md``
+    installed.
+    """
+
+    job_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = job_dir / "out"
+    for index, array in enumerate(inputs):
+        np.save(job_dir / "in_{}.npy".format(index), np.asarray(array))
+    payload = dict(job)
+    payload["params"] = dict(job.get("params", {}))
+    payload["params"]["n_inputs"] = len(inputs)
+    (job_dir / "job.json").write_text(json.dumps(payload))
+
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = str(_REPO_ROOT) + (
+        os.pathsep + existing if existing else ""
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pdb_md.msm.backends.worker",
+            "--job",
+            str(job_dir / "job.json"),
+            "--out",
+            str(out_dir),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    return proc, out_dir
+
+
+def test_worker_roundtrip_tica(tmp_path):
+    pytest.importorskip("deeptime")
+    rng = np.random.default_rng(0)
+    features = [rng.normal(size=(120, 5)), rng.normal(size=(80, 5))]
+    job = {
+        "engine": "deeptime",
+        "operation": "tica",
+        "params": {"lag_frames": 2, "dim": 3},
+    }
+
+    proc, out_dir = _worker_run(job, features, tmp_path / "job")
+    assert proc.returncode == 0, proc.stderr
+
+    assert (out_dir / "result.json").is_file()
+    assert (out_dir / "out_projection.npy").is_file()
+    manifest = json.loads((out_dir / "result.json").read_text())
+    assert manifest["arrays"]["projection"] == "out_projection.npy"
+    assert np.load(out_dir / "out_projection.npy").shape == (200, 3)
+
+
+def test_subprocess_backend_matches_in_process():
+    pytest.importorskip("deeptime")
+    rng = np.random.default_rng(1)
+    features = [rng.normal(size=(90, 4)), rng.normal(size=(60, 4))]
+
+    in_process = DeeptimeBackend()
+    subprocess_backend = SubprocessBackend(sys.executable, "deeptime")
+
+    expected = in_process.tica(features, 2, 2)
+    actual = subprocess_backend.tica(features, 2, 2)
+    assert actual.shape == expected.shape
+    assert np.allclose(actual, expected, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Optional real-engine smoke tests (skipped when the engine is absent)
+# ---------------------------------------------------------------------------
+
+
+def test_pyemma_backend_smoke():
+    pytest.importorskip("pyemma")
+    be = PyEMMABackend()
+    assert be.mode == "in-process"
+    dtrajs = [np.array([0, 1] * 300)]
+    model = be.msm(dtrajs, lag_frames=1, reversible=True)
+    assert model.tpm.shape == (2, 2)
+    assert np.isclose(abs(model.eigenvalues[0]), 1.0, atol=1e-6)
+    projection = be.tica(
+        [np.random.default_rng(0).normal(size=(100, 4))], 2, 2
+    )
+    assert projection.shape == (100, 2)
+
+
+def test_msmbuilder_backend_smoke():
+    pytest.importorskip("msmbuilder")
+    be = MSMBuilderBackend()
+    assert be.mode == "in-process"
+    dtrajs = [np.array([0, 1] * 300)]
+    model = be.msm(dtrajs, lag_frames=1, reversible=True)
+    assert model.tpm.shape == (2, 2)
+    assert np.isclose(abs(model.eigenvalues[0]), 1.0, atol=1e-6)
+    with pytest.raises(BackendError, match="CK test"):
+        be.ck(dtrajs, 1, [1, 2], 2)
+
+
+# ---------------------------------------------------------------------------
+# Protocol conformance
+# ---------------------------------------------------------------------------
+
+_PROTOCOL_METHODS = (
+    "tica",
+    "tica_diagnostics",
+    "cluster",
+    "msm",
+    "its",
+    "ck",
+    "pcca",
+    "stationary_distribution",
+    "tpt",
+    "mfpt",
+    "gmrq",
+)
+
+
+@pytest.mark.parametrize(
+    "backend_class,expected_mode",
+    [
+        (DeeptimeBackend, "in-process"),
+        (PyEMMABackend, "in-process"),
+        (MSMBuilderBackend, "in-process"),
+        (SubprocessBackend, "subprocess"),
+    ],
+)
+def test_backend_class_implements_full_protocol(backend_class, expected_mode):
+    assert backend_class.mode == expected_mode
+    if backend_class is SubprocessBackend:
+        instance = SubprocessBackend(sys.executable, "deeptime")
+    else:
+        instance = backend_class()
+    assert isinstance(instance.name, str)
+    for method in _PROTOCOL_METHODS:
+        assert callable(
+            getattr(instance, method, None)
+        ), "{} does not implement {}".format(backend_class.__name__, method)

@@ -1,9 +1,9 @@
 """Backend-neutral protocol and result types for the MSM algorithm layer.
 
 The MSM pipeline is written against this small protocol so the same stages can
-run on deeptime (this task) and on the pyemma / msmbuilder backends added in a
-later task.  This module imports only numpy and the standard library; the
-concrete backends are responsible for importing their own engine lazily.
+run on deeptime, PyEMMA, MSMBuilder, or the subprocess adapter.  This module
+imports only numpy and the standard library; the concrete backends are
+responsible for importing their own engine lazily.
 """
 
 from dataclasses import dataclass
@@ -40,6 +40,9 @@ class Backend(Protocol):
 
     name: str
     version: Optional[str]
+    #: ``"in-process"`` for engines imported into this interpreter and
+    #: ``"subprocess"`` for the worker-backed adapter.
+    mode: str
 
     def tica(
         self, features: List[np.ndarray], lag_frames: int, dim: int
