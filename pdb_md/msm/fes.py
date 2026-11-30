@@ -285,7 +285,19 @@ def reweight_fes(
     cv_values = data[:, cv_indices].astype(float)
 
     if ranges is not None:
-        ranges = [tuple(r) for r in ranges]
+        ranges = list(ranges)
+        # Accept a bare ``(lo, hi)`` pair for a single CV.
+        if len(cv_indices) == 1 and len(ranges) == 2 and np.isscalar(ranges[0]):
+            ranges = [tuple(ranges)]
+        else:
+            ranges = [tuple(pair) for pair in ranges]
+        if len(ranges) != len(cv_indices):
+            raise MsmError(
+                "ranges has {} entries but {} CV column(s) were selected".format(
+                    len(ranges), len(cv_indices)
+                ),
+                hint="Pass exactly one (min, max) range per CV axis.",
+            )
 
     if len(cv_indices) == 1:
         histogram, edges = np.histogram(
@@ -334,10 +346,13 @@ def run_wham(windows: Path, gmx: str = "gmx", out: Optional[Path] = None) -> Non
     A missing prerequisite or a non-zero exit raises :class:`MsmError`.
     """
 
-    windows = Path(windows)
+    # Resolve both paths before building the command: ``cwd`` is set to the
+    # windows directory, so a relative path would otherwise be resolved twice
+    # (once here, once against ``cwd``) and point at the wrong place.
+    windows = Path(windows).resolve()
     if out is None:
         out = windows
-    out = Path(out)
+    out = Path(out).resolve()
 
     for required in ("tpr-files.dat", "pullf-files.dat"):
         candidate = windows / required

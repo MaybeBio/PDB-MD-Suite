@@ -6,6 +6,7 @@ mdtraj, pandas); only numpy is used.
 
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -200,6 +201,86 @@ def test_reweight_cli_accepts_explicit_cv_col(tmp_path):
     # A single explicit CV produces the 1D "cv1,<name>" CSV layout.
     header = (out / "fes.csv").read_text().splitlines()[0]
     assert header == "cv1,fes"
+
+
+def test_wham_relative_paths_resolve_with_fake_gmx(tmp_path, monkeypatch):
+    windows = tmp_path / "windows"
+    windows.mkdir()
+    (windows / "tpr-files.dat").write_text("run.tpr\n")
+    (windows / "pullf-files.dat").write_text("pullf.xvg\n")
+
+    log = tmp_path / "gmx.log"
+    fake = tmp_path / "fake-gmx"
+    fake.write_text(
+        "#!/bin/sh\n"
+        '{\n  echo "CWD=$PWD"\n  for arg in "$@"; do echo "ARG=$arg"; done\n'
+        '} > "$FAKE_GMX_LOG"\n'
+        'prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [ "$prev" = "-o" ] || [ "$prev" = "-hist" ]; then : > "$arg"; fi\n'
+        '  prev="$arg"\n'
+        "done\n"
+        "exit 0\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("FAKE_GMX_LOG", str(log))
+    # Relative windows/out paths exercised from the tmp_path cwd.
+    monkeypatch.chdir(tmp_path)
+
+    run_wham("windows", gmx=str(fake), out="results")
+
+    results = tmp_path / "results"
+    assert (results / "pmf.xvg").exists()
+    assert (results / "histo.xvg").exists()
+
+    lines = log.read_text().splitlines()
+    cwd_value = next(line[len("CWD="):] for line in lines if line.startswith("CWD="))
+    assert Path(cwd_value).resolve() == windows.resolve()
+
+    args = [line[len("ARG="):] for line in lines if line.startswith("ARG=")]
+    assert args[0] == "wham"
+    for flag, name in (
+        ("-it", "tpr-files.dat"),
+        ("-if", "pullf-files.dat"),
+        ("-o", "pmf.xvg"),
+        ("-hist", "histo.xvg"),
+    ):
+        value = Path(args[args.index(flag) + 1])
+        assert value.is_absolute()
+        assert value.name == name
+        assert value.exists()
+
+
+def test_reweight_ranges_count_must_match_cv_dimensions():
+    n_frames = 10
+    colvar = np.column_stack(
+        [
+            np.arange(n_frames, dtype=float),
+            np.linspace(-1.0, 1.0, n_frames),
+            np.linspace(1.0, -1.0, n_frames),
+            np.ones(n_frames),
+        ]
+    )
+
+    with pytest.raises(MsmError, match="ranges"):
+        reweight_fes(
+            colvar, bias_col=3, temp=310, bins=4, cv_cols=[1, 2], ranges=[(-1.0, 1.0)]
+        )
+    with pytest.raises(MsmError, match="ranges"):
+        reweight_fes(
+            colvar,
+            bias_col=3,
+            temp=310,
+            bins=4,
+            cv_cols=[1],
+            ranges=[(-1.0, 1.0), (0.0, 1.0)],
+        )
+
+    # A bare (lo, hi) pair is accepted for a single CV.
+    result = reweight_fes(
+        colvar, bias_col=3, temp=310, bins=4, cv_cols=[1], ranges=(-1.0, 1.0)
+    )
+    assert result["fes"].shape == (1, 4)
 
 
 def test_fes_help_works_without_optional_deps():
