@@ -19,6 +19,7 @@ from .deps import check_engine
 from .errors import ConfigError, MsmError
 from .plan import (
     StageFactory,
+    active_stage_keys,
     build_stages,
     compute_actions,
     execute,
@@ -48,6 +49,7 @@ def stage_factories() -> Dict[str, StageFactory]:
     from .stages.cluster import ClusterStage
     from .stages.featurize import FeaturizeStage
     from .stages.macro import MacroStage
+    from .stages.report import ReportStage
     from .stages.tica import TicaStage
     from .stages.tpt import TptStage
     from .stages.validate import ValidateStage
@@ -60,6 +62,7 @@ def stage_factories() -> Dict[str, StageFactory]:
         "validate": ValidateStage,
         "macro": MacroStage,
         "tpt": TptStage,
+        "report": ReportStage,
     }
 
 
@@ -182,7 +185,7 @@ def _run_pipeline(
     """
 
     cfg = load_config(config)
-    keys = _select_keys(stage_plan(), from_key, to_key, only)
+    keys = _select_keys(active_stage_keys(cfg), from_key, to_key, only)
     stages = build_stages(cfg, stage_factories())
 
     # A dry run is cheap and must remain possible before any stage is wired.

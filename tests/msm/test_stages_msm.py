@@ -602,3 +602,147 @@ def test_tpt_rejects_out_of_range_source(toy_run):
     )
     with pytest.raises(ConfigError):
         TptStage(cfg).run(ctx)
+
+
+# ---------------------------------------------------------------------------
+# report stage: figures and the markdown summary
+# ---------------------------------------------------------------------------
+
+
+def _write_complete_config(
+    root, *, tpt=True, figures=None, name="complete.yaml", n_macrostates=2
+):
+    """Write a complete build→validate→macro→(tpt)→report config."""
+
+    if figures is None:
+        figures = [
+            "its",
+            "gmrq",
+            "ck",
+            "tica_projection",
+            "fes",
+            "network",
+            "flux",
+            "populations",
+            "mfpt",
+        ]
+    tpt_block = ""
+    if tpt:
+        tpt_block = "tpt:\n  source: 0\n  sink: 1\n"
+    path = root / name
+    path.write_text(
+        "schema_version: 1\n"
+        "run_name: complete_toy\n"
+        "workdir: .\n"
+        "seed: 7\n"
+        "system:\n"
+        "  temperature_K: 310.0\n"
+        "input:\n"
+        "  topology: top.pdb\n"
+        '  trajectories: ["traj_*.xtc"]\n'
+        "features:\n"
+        "  - name: distances\n"
+        "    kind: distances\n"
+        "    mode: explicit\n"
+        "    pairs: [[0, 1], [1, 2], [2, 3], [3, 4], [0, 4]]\n"
+        "decomposition:\n"
+        "  method: tica\n"
+        "  dim: 2\n"
+        "  lag_ns: {lag}\n"
+        "cluster:\n"
+        "  method: kcenters\n"
+        "  n_microstates: 4\n"
+        "msm:\n"
+        "  lag_ns: {lag}\n"
+        "macro:\n"
+        "  method: pcca+\n"
+        "  n_macrostates: {n}\n"
+        "validate:\n"
+        "  lag_grid_ns: [0.01, 0.02]\n"
+        "  dim_grid: [2]\n"
+        "  microstate_grid: [2, 3, 4]\n"
+        "  gmrq_folds: 2\n"
+        "  gmrq_score_dim: 2\n"
+        "  ck_lags: [1]\n"
+        "  bootstrap: 0\n"
+        "{tpt}"
+        "report:\n"
+        "  formats: [md]\n"
+        "  figures: [{figures}]\n".format(
+            lag=TOY_LAG_NS,
+            n=int(n_macrostates),
+            tpt=tpt_block,
+            figures=", ".join(figures),
+        )
+    )
+    return path
+
+
+@pytest.fixture
+def toy_complete_run(toy_run, msm_runner):
+    """A toy run through build→validate→macro→tpt→report."""
+
+    pytest.importorskip("mdtraj")
+    pytest.importorskip("yaml")
+    pytest.importorskip("deeptime")
+    pytest.importorskip("matplotlib")
+    cfg = load_config(_write_complete_config(toy_run))
+    keys = ("build", "validate", "macro", "tpt", "report")
+    root = msm_runner(cfg, keys=keys)
+    return SimpleNamespace(root=root, cfg=cfg)
+
+
+def test_report_writes_markdown_and_figures(toy_complete_run):
+    run = toy_complete_run.root
+    md = (run / "report/report.md").read_text()
+    assert "## Run summary" in md and "## Reproducibility" in md
+    for name in ("its", "network", "populations"):
+        path = run / "report/{}.png".format(name)
+        assert path.is_file()
+        assert path.stat().st_size > 1024
+
+    # Registration contract: the factory registry exposes the report stage.
+    assert "report" in stage_factories()
+
+
+def test_report_without_tpt_skips_flux_and_mfpt(toy_run, msm_runner):
+    pytest.importorskip("mdtraj")
+    pytest.importorskip("yaml")
+    pytest.importorskip("deeptime")
+    pytest.importorskip("matplotlib")
+    from pdb_md.msm.plan import build_stages
+
+    cfg = load_config(
+        _write_complete_config(toy_run, tpt=False, name="complete_no_tpt.yaml")
+    )
+    root = msm_runner(cfg, keys=("build", "validate", "macro", "report"))
+
+    md = (root / "report/report.md").read_text().lower()
+    assert "tpt" in md and "disabled" in md
+
+    assert not (root / "report/flux.png").exists()
+    assert not (root / "report/mfpt.png").exists()
+    assert (root / "report/its.png").is_file()
+
+    # Without a tpt section the stage must not even be planned or verified.
+    built = [stage.key for stage in build_stages(cfg, stage_factories())]
+    assert "report" in built
+    assert "tpt" not in built
+
+
+def test_report_fes_figure_is_written(toy_run, msm_runner):
+    pytest.importorskip("mdtraj")
+    pytest.importorskip("yaml")
+    pytest.importorskip("deeptime")
+    pytest.importorskip("matplotlib")
+
+    cfg = load_config(
+        _write_complete_config(
+            toy_run, tpt=False, figures=["fes"], name="complete_fes.yaml"
+        )
+    )
+    root = msm_runner(cfg, keys=("build", "validate", "macro", "report"))
+
+    path = root / "report/fes.png"
+    assert path.is_file()
+    assert path.stat().st_size > 1024

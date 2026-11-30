@@ -90,17 +90,35 @@ def stage_plan() -> Tuple[str, ...]:
     return _STAGE_PLAN
 
 
+def active_stage_keys(cfg: MsmRunConfig) -> Tuple[str, ...]:
+    """Return the plan keys enabled by ``cfg``.
+
+    ``tpt`` is the only conditional stage: it needs ``tpt.source`` and
+    ``tpt.sink``, so without a ``tpt`` section there is nothing to run or
+    verify.  The fixed :func:`stage_plan` is left untouched for display and
+    ``--from``/``--to`` bookkeeping.
+    """
+
+    if cfg.tpt is None:
+        return tuple(key for key in _STAGE_PLAN if key != "tpt")
+    return _STAGE_PLAN
+
+
 def build_stages(
     cfg: MsmRunConfig, factories: Dict[str, StageFactory]
 ) -> List[Stage]:
     """Instantiate the registered stages, preserving :func:`stage_plan` order.
 
-    Keys absent from ``factories`` are skipped, so partially wired pipelines
-    (and this task's empty registry) still work.
+    Keys absent from ``factories`` and stages disabled by ``cfg`` (see
+    :func:`active_stage_keys`) are skipped, so partially wired pipelines and
+    no-TPT configurations still work.
     """
 
+    enabled = set(active_stage_keys(cfg))
     stages: List[Stage] = []
     for key in _STAGE_PLAN:
+        if key not in enabled:
+            continue
         factory = factories.get(key)
         if factory is None:
             continue
