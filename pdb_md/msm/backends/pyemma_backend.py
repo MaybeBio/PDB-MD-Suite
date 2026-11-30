@@ -118,6 +118,17 @@ def _gmrq_summary(scores: List[float], mode: str) -> Dict[str, Any]:
     }
 
 
+def expected_n_states(trajectories: List[np.ndarray]) -> int:
+    """Return ``max(label) + 1`` across the integer trajectories."""
+
+    maxima = [
+        int(np.max(np.asarray(trajectory)))
+        for trajectory in trajectories
+        if np.asarray(trajectory).size
+    ]
+    return max(maxima) + 1 if maxima else 0
+
+
 class PyEMMABackend:
     """MSM algorithms backed by PyEMMA."""
 
@@ -251,8 +262,14 @@ class PyEMMABackend:
             raise BackendError("lag_frames must be >= 1 (got {})".format(lag_frames))
 
         try:
+            # ``connectivity="none"`` keeps every labelled microstate active so
+            # the model dimension matches the discretization the stage layer
+            # trimmed (PyEMMA's default would silently drop disconnected states).
             model = estimate_markov_model(
-                trajectories, lag=lag_frames, reversible=bool(reversible)
+                trajectories,
+                lag=lag_frames,
+                reversible=bool(reversible),
+                connectivity="none",
             )
             counts = _dense(model.count_matrix_active)
             tpm = np.asarray(model.transition_matrix, dtype=float)
@@ -261,6 +278,16 @@ class PyEMMABackend:
             raise
         except Exception as exc:
             raise BackendError("pyemma MSM estimation failed: {}".format(exc)) from exc
+
+        n_expected = expected_n_states(trajectories)
+        if tpm.shape[0] != n_expected:
+            raise BackendError(
+                "pyemma returned an MSM with {} states but the discretization "
+                "has {} states; engine-side trimming removed microstates. "
+                "Re-cluster with a larger n_microstates or use a longer lag.".format(
+                    tpm.shape[0], n_expected
+                )
+            )
 
         return TransitionModel(
             counts=counts,
@@ -275,7 +302,7 @@ class PyEMMABackend:
         self, dtrajs: List[np.ndarray], lag_frames_list: List[int], n_eigs: int
     ) -> np.ndarray:
         _require_pyemma()
-        from pyemma.msm import estimate_markov_model
+        from pyemma.msm import timescales_msm
 
         trajectories = _validated_dtrajs(dtrajs)
         if not isinstance(lag_frames_list, (list, tuple)) or not lag_frames_list:
@@ -286,26 +313,38 @@ class PyEMMABackend:
             raise BackendError("n_eigs must be >= 1 (got {})".format(n_eigs))
 
         result = np.full((len(lags), n_eigs), np.nan, dtype=float)
+        positive = [lag for lag in lags if lag >= 1]
+        if not positive:
+            return result
+
+        try:
+            implied = timescales_msm(
+                trajectories,
+                lags=sorted(set(positive)),
+                nits=max(1, n_eigs - 1),
+                show_progress=False,
+            )
+            successful_lags = np.asarray(implied.lags, dtype=int)
+            values = np.asarray(implied.timescales, dtype=float)
+        except BackendError:
+            raise
+        except Exception as exc:
+            raise BackendError(
+                "pyemma implied timescales failed: {}".format(exc)
+            ) from exc
+
+        # ``timescales_msm`` drops lags it cannot estimate and sorts the rest;
+        # map each successful lag back onto the caller's row order.  Column 0 is
+        # the stationary (infinite) timescale, which the stage layer drops.
+        position = {int(lag): row for row, lag in enumerate(successful_lags)}
         for row, lag in enumerate(lags):
-            if lag < 1:
+            index = position.get(lag)
+            if index is None:
                 continue
-            try:
-                model = estimate_markov_model(
-                    trajectories, lag=lag, reversible=True
-                )
-                n_timescales = int(model.transition_matrix.shape[0]) - 1
-                k = min(n_eigs - 1, n_timescales)
-                values = (
-                    np.asarray(model.timescales(k=k), dtype=float)
-                    if k > 0
-                    else np.empty(0)
-                )
-            except Exception:
-                # Leave the whole row NaN: this lag has no estimable MSM.
-                continue
-            result[row, 0] = np.inf  # stationary timescale, dropped by stages
-            width = min(values.size, n_eigs - 1)
-            result[row, 1 : 1 + width] = values[:width]
+            result[row, 0] = np.inf
+            width = min(values.shape[1] if values.ndim == 2 else 0, n_eigs - 1)
+            if width > 0:
+                result[row, 1 : 1 + width] = values[index, :width]
         return result
 
     # -- Chapman-Kolmogorov ------------------------------------------------

@@ -142,6 +142,20 @@ class BuildStage:
             remapped, lag_frames, bool(cfg.msm.reversible)
         )
 
+        # An engine may trim disconnected microstates internally (PyEMMA's
+        # default connectivity, MSMBuilder's ergodic cutoff, ...).  The MSM
+        # dimension must match the state map, otherwise ``state_map.npy`` and
+        # ``centers.npy`` would not line up with ``tpm.npy``.
+        if int(np.asarray(model.tpm).shape[0]) != int(state_map.size):
+            raise PreflightError(
+                "backend returned an MSM with {} states but {} connected "
+                "states were expected; engine-side trimming removed "
+                "microstates. Re-cluster with a larger n_microstates or use a "
+                "longer lag.".format(
+                    int(np.asarray(model.tpm).shape[0]), int(state_map.size)
+                )
+            )
+
         msm_root = root / "msm"
         msm_root.mkdir(parents=True, exist_ok=True)
         np.save(msm_root / "counts.npy", np.asarray(model.counts, dtype=float))

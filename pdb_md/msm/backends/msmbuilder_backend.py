@@ -28,11 +28,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from ..cluster import greedy_kcenters
 from ..errors import BackendError
 from .base import TransitionModel
 from .deeptime_backend import _dense, _validated_dtrajs, _validated_square
-from .pyemma_backend import _gmrq_summary, gmrq_splits
+from .pyemma_backend import _gmrq_summary, expected_n_states, gmrq_splits
 
 #: Install hint shown whenever MSMBuilder is missing.
 _INSTALL_HINT = "pip install msmbuilder"
@@ -181,10 +180,26 @@ class MSMBuilderBackend:
         method = str(method)
 
         if method == "kcenters":
+            _require_msmbuilder()
+            from msmbuilder.cluster import KCenters
+
             try:
-                return greedy_kcenters(points, n_microstates, seed)
-            except ValueError as exc:
-                raise BackendError(str(exc)) from exc
+                estimator = KCenters(
+                    n_clusters=n_microstates,
+                    metric="euclidean",
+                    random_state=int(seed),
+                ).fit([points])
+                labels = np.concatenate(
+                    [np.asarray(label, dtype=np.intp) for label in estimator.labels_]
+                )
+                centers = np.asarray(estimator.cluster_centers_, dtype=float)
+            except BackendError:
+                raise
+            except Exception as exc:
+                raise BackendError(
+                    "msmbuilder KCenters failed: {}".format(exc)
+                ) from exc
+            return labels, centers
 
         if method == "kmeans":
             _require_msmbuilder()
@@ -224,9 +239,14 @@ class MSMBuilderBackend:
             raise BackendError("lag_frames must be >= 1 (got {})".format(lag_frames))
 
         try:
+            # ``ergodic_cutoff=0`` keeps every labelled microstate; the
+            # pseudocount makes the MLE estimator well-defined without the
+            # "mle + ergodic_cutoff<=0" warning.
             model = MarkovStateModel(
                 lag_time=lag_frames,
                 reversible_type="mle" if reversible else None,
+                ergodic_cutoff=0,
+                prior_counts=1,
             ).fit(trajectories)
             counts = _dense(model.countsmat_)
             tpm = np.asarray(model.transmat_, dtype=float)
@@ -235,6 +255,15 @@ class MSMBuilderBackend:
             raise
         except Exception as exc:
             raise BackendError("msmbuilder MSM estimation failed: {}".format(exc)) from exc
+
+        n_expected = expected_n_states(trajectories)
+        if tpm.shape[0] != n_expected:
+            raise BackendError(
+                "msmbuilder returned an MSM with {} states but the "
+                "discretization has {} states; engine-side trimming removed "
+                "microstates. Re-cluster with a larger n_microstates or use a "
+                "longer lag.".format(tpm.shape[0], n_expected)
+            )
 
         return TransitionModel(
             counts=counts,

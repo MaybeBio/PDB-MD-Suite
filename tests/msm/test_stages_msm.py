@@ -315,6 +315,51 @@ def test_build_writes_its_table(toy_run, msm_runner):
     assert any(np.isfinite(value) for value in timescales)
 
 
+def test_build_rejects_backend_tpm_with_fewer_states(toy_run):
+    pytest.importorskip("mdtraj")
+    pytest.importorskip("yaml")
+    pytest.importorskip("deeptime")
+
+    from pdb_md.msm.backends.base import TransitionModel
+    from pdb_md.msm.msmcore import trim_to_largest_connected
+    from pdb_md.msm.plan import StageContext
+    from pdb_md.msm.stages.build import BuildStage
+
+    dtrajs = [
+        np.asarray(dtraj, dtype=np.intp)
+        for dtraj in np.load(toy_run / "cluster/dtrajs.npy", allow_pickle=True)
+    ]
+    centers = np.load(toy_run / "cluster/centers.npy")
+    _, state_map = trim_to_largest_connected(dtrajs, centers.shape[0])
+    n_expected = int(state_map.size)
+    assert n_expected > 1
+
+    n_returned = n_expected - 1
+
+    class _TrimmingBackend:
+        name = "trimming"
+        version = None
+
+        def msm(self, dtrajs, lag_frames, reversible):
+            return TransitionModel(
+                counts=np.zeros((n_returned, n_returned)),
+                tpm=np.eye(n_returned),
+                eigenvalues=np.ones(n_returned),
+                lag_frames=int(lag_frames),
+            )
+
+    cfg = _build_config(toy_run)
+    ctx = StageContext(
+        cfg=cfg,
+        root=toy_run,
+        state=None,
+        log_dir=toy_run / "logs",
+        backend=_TrimmingBackend(),
+    )
+    with pytest.raises(PreflightError, match="states"):
+        BuildStage(cfg).run(ctx)
+
+
 def test_build_trimmed_centers_match_state_map(toy_run, msm_runner):
     pytest.importorskip("mdtraj")
     pytest.importorskip("yaml")

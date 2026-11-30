@@ -481,6 +481,28 @@ def test_msmbuilder_backend_smoke():
         be.ck(dtrajs, 1, [1, 2], 2)
 
 
+def test_msmbuilder_kcenters_cluster_uses_reference_estimator():
+    pytest.importorskip("msmbuilder")
+    projection = np.array(
+        [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0], [10.0, 10.0]]
+    )
+    be = MSMBuilderBackend()
+    labels, centers = be.cluster(projection, "kcenters", 2, 0)
+    assert labels.shape == (projection.shape[0],)
+    assert labels.dtype.kind == "i"
+    assert centers.shape == (2, projection.shape[1])
+    assert len(np.unique(labels)) == 2
+
+
+def test_subprocess_backend_bad_interpreter_raises_backend_error():
+    missing = "/definitely/not/a/python/interpreter"
+    be = SubprocessBackend(missing, "deeptime")
+    with pytest.raises(BackendError) as excinfo:
+        be.tica([np.zeros((6, 3))], lag_frames=1, dim=2)
+    assert missing in str(excinfo.value)
+    assert isinstance(excinfo.value.__cause__, OSError)
+
+
 # ---------------------------------------------------------------------------
 # Protocol conformance
 # ---------------------------------------------------------------------------
