@@ -262,14 +262,13 @@ class PyEMMABackend:
             raise BackendError("lag_frames must be >= 1 (got {})".format(lag_frames))
 
         try:
-            # ``connectivity="none"`` keeps every labelled microstate active so
-            # the model dimension matches the discretization the stage layer
-            # trimmed (PyEMMA's default would silently drop disconnected states).
+            # PyEMMA only implements ``connectivity="largest"`` (the default);
+            # the post-fit guard below turns any engine-side trimming into an
+            # explicit error instead of silently misindexing state_map/centers.
             model = estimate_markov_model(
                 trajectories,
                 lag=lag_frames,
                 reversible=bool(reversible),
-                connectivity="none",
             )
             counts = _dense(model.count_matrix_active)
             tpm = np.asarray(model.transition_matrix, dtype=float)
@@ -326,6 +325,15 @@ class PyEMMABackend:
             )
             successful_lags = np.asarray(implied.lags, dtype=int)
             values = np.asarray(implied.timescales, dtype=float)
+        except RuntimeError as exc:
+            # ``timescales_msm`` reports "Estimation has failed at ALL
+            # lagtimes" as a RuntimeError; that is a data limitation, not a
+            # backend fault, so return the all-NaN rows expected per lag.
+            if "failed at ALL lagtimes" in str(exc):
+                return result
+            raise BackendError(
+                "pyemma implied timescales failed: {}".format(exc)
+            ) from exc
         except BackendError:
             raise
         except Exception as exc:

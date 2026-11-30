@@ -503,6 +503,71 @@ def test_subprocess_backend_bad_interpreter_raises_backend_error():
     assert isinstance(excinfo.value.__cause__, OSError)
 
 
+def _install_fake_pyemma(monkeypatch, msm_module):
+    """Put fake ``pyemma`` / ``pyemma.msm`` modules into ``sys.modules``."""
+
+    import types
+
+    package = types.ModuleType("pyemma")
+    package.msm = msm_module
+    monkeypatch.setitem(sys.modules, "pyemma", package)
+    monkeypatch.setitem(sys.modules, "pyemma.msm", msm_module)
+
+
+def test_pyemma_its_all_lags_fail_returns_nan_rows(monkeypatch):
+    import types
+
+    msm_module = types.ModuleType("pyemma.msm")
+
+    def _fail(*args, **kwargs):
+        raise RuntimeError(
+            "Estimation has failed at ALL lagtimes. Details:\nlag 1: no data"
+        )
+
+    msm_module.timescales_msm = _fail
+    _install_fake_pyemma(monkeypatch, msm_module)
+
+    be = PyEMMABackend()
+    result = be.its([np.array([0, 1] * 50)], [1, 2, 3], n_eigs=3)
+    assert result.shape == (3, 3)
+    assert np.isnan(result).all()
+
+
+def test_pyemma_its_genuine_failure_is_backend_error(monkeypatch):
+    import types
+
+    msm_module = types.ModuleType("pyemma.msm")
+
+    def _bad(*args, **kwargs):
+        raise ValueError("bad input")
+
+    msm_module.timescales_msm = _bad
+    _install_fake_pyemma(monkeypatch, msm_module)
+
+    be = PyEMMABackend()
+    with pytest.raises(BackendError, match="implied timescales"):
+        be.its([np.array([0, 1] * 50)], [1, 2], n_eigs=2)
+
+
+def test_pyemma_msm_rejects_trimmed_state_count(monkeypatch):
+    import types
+
+    class _TrimmedModel:
+        count_matrix_active = np.eye(1)
+        transition_matrix = np.eye(1)
+
+        def eigenvalues(self):
+            return np.ones(1)
+
+    msm_module = types.ModuleType("pyemma.msm")
+    msm_module.estimate_markov_model = lambda *args, **kwargs: _TrimmedModel()
+    _install_fake_pyemma(monkeypatch, msm_module)
+
+    be = PyEMMABackend()
+    with pytest.raises(BackendError, match="states"):
+        be.msm([np.array([0, 1, 2] * 20)], lag_frames=1, reversible=True)
+
+
 # ---------------------------------------------------------------------------
 # Protocol conformance
 # ---------------------------------------------------------------------------
