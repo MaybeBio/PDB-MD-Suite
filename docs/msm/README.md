@@ -4,7 +4,7 @@
 
 本目录的文档面向两类读者：
 
-- **第一次使用者**：先读本页的安装、命令与流水线，再按 [`00-methodology.md`](00-methodology.md) 逐阶段理解参数。
+- **第一次使用者**：先读本页的安装、命令与流水线，再按 [`00-methodology.md`](00-methodology.md) 逐阶段理解参数。想动手时从 [`tutorial/README.md`](tutorial/README.md) 的六级阶梯开始。
 - **要复现论文或审查方法的人**：直接看 [`01-thesis-evidence.md`](01-thesis-evidence.md) 的证据表与原文摘录，再用 [`02-reproduce.md`](02-reproduce.md) 的 `msm.yaml` 和 [`03-pitfalls.md`](03-pitfalls.md) 的排查表。
 
 > 所有文档统一区分 **【论文原文】**（六篇 SJTU 学位论文的陈述与参数）与 **【本模块】**（`pdb-md` 的工程选择）。两者不能混用。
@@ -26,6 +26,7 @@
 | [`01-thesis-evidence.md`](01-thesis-evidence.md) | 六篇论文的参数对照表（王灵燕、田佳琪、林梦娜、宋开元、郝志强、崔晓晨）与逐条原文摘录、章节锚点 |
 | [`02-reproduce.md`](02-reproduce.md) | 逐篇完整 `msm.yaml`；论文工具链（MSMBuilder/PyEMMA）与本模块（deeptime）的逐项偏差 |
 | [`03-pitfalls.md`](03-pitfalls.md) | 采样收敛、连通性、lag、GMRQ 过拟合、C-K 误差、宏观态数、重加权偏差、PBC、`mode: explicit`/`max_pairs` 等陷阱 |
+| [`tutorial/README.md`](tutorial/README.md) | 上手路线：已知答案合成链 → 丙氨酸二肽 → 三后端对比；含三个可运行脚本 |
 
 ---
 

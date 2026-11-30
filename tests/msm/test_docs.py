@@ -1,10 +1,17 @@
 """Documentation contract tests for the MSM docs and README section."""
 
+import ast
 import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCS = REPO_ROOT / "docs" / "msm"
+TUTORIAL = DOCS / "tutorial"
+TUTORIAL_SCRIPTS = (
+    "01_synthetic_chain.py",
+    "02_alanine_dipeptide.py",
+    "03_backend_compare.py",
+)
 
 DOC_NAMES = (
     "README.md",
@@ -71,6 +78,17 @@ def _check_ignore(path):
         capture_output=True,
         text=True,
     )
+
+
+def test_tutorial_exists_and_scripts_parse():
+    readme = TUTORIAL / "README.md"
+    assert readme.is_file(), "missing docs/msm/tutorial/README.md"
+    text = readme.read_text(encoding="utf-8")
+    assert "01_synthetic_chain.py" in text
+    for name in TUTORIAL_SCRIPTS:
+        script = TUTORIAL / name
+        assert script.is_file(), "missing tutorial script {}".format(name)
+        ast.parse(script.read_text(encoding="utf-8"))
 
 
 def test_docs_msm_is_tracked_but_superpowers_stays_ignored():
