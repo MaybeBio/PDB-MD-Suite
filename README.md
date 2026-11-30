@@ -31,7 +31,7 @@ Alongside it, <code>select</code>, <code>res-rename</code>, <code>termini-rm5p</
   <a href="#installation">Installation</a> ·
   <a href="#usage">Usage</a> ·
   <a href="#-features">Features</a> ·
-  <a href="#-end-to-end-md-pipeline-pdb-md-md">MD Pipeline</a> ·
+  <a href="#md-pipeline">MD Pipeline</a> ·
   <a href="#prerequisites">Prerequisites</a>
 </p>
 
@@ -1385,6 +1385,8 @@ GMRQ) are not the thesis toolchain.
   tpt/                      # fluxes.csv, pathways.json, mfpt.npy, meta.json
   report/                   # report.md, *.png
 ```
+
+<a id="md-pipeline"></a>
 
 ## 1️⃣1️⃣ End-to-end MD pipeline (`pdb-md md`)
 

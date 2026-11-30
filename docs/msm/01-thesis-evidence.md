@@ -23,7 +23,7 @@
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | 王灵燕 `#3.2.4` | AAG–DNA（3MeA 翻转）；HOXD9–DNA 滑行 | AAG：240 × 100 ns；HOXD9：累计约 30 µs | 24 µs（AAG） | 2006 个重原子距离对（dp1） | 4 个 tIC / 20 ns | 500 | K-centers | 20 ns | 7（PCCA+） | ITS + GMRQ（50 折，1:1）+ C-K（k=1–4）+ 截短数据集 | MSMBuilder 3.8；GROMACS 2019 |
 | 田佳琪 `#3.2.4`、`#4.2.4` | ppGalNAc-T2 催化环；TDG–DNA 滑行 | 199 或 252 × 100 ns（分章节） | 约 20–25 µs | dp1（TDG 章节为 1314 个距离对） | 4 个 tIC / 20 ns | 500 | K-centers | 20 ns（TDG 为 30 ns） | 5（T2）/ 9（TDG），PCCA+ | ITS + 截短数据集收敛性（原文未报告 GMRQ） | MSMBuilder 3.8 |
-| 林梦娜 `#2.1.3`、`#3.1.3` | MHC-I 装载抗原肽；gp41 发夹前结构 | MHC-I：241 × 100 ns；gp41：238 × 100 ns | 24.1 µs / 23.8 µs | 3888 / 2592 个距离对 | 4 个 tIC | 500 | K-centers | 20 ns（C-K） | 4（MHC-I）/ 6（gp41），PCCA+ | ITS 网格（10/20/30 ns × 500–800 微态）+ C-K + 截短 | MSMBuilder 3.8；GROMACS 5.1.5 |
+| 林梦娜 `#2.1.3`、`#3.1.3` | MHC-I 装载抗原肽；gp41 发夹前结构 | MHC-I：241 × 100 ns；gp41：238 × 100 ns（原文） | 24.1 µs / 约 23.8 µs（由 238×100 ns 计） | 3888 / 2592 个距离对 | 4 个 tIC | 500 | K-centers | 20 ns（C-K） | 4（MHC-I）/ 6（gp41），PCCA+ | ITS 网格（10/20/30 ns × 500–800 微态）+ C-K + 截短 | MSMBuilder 3.8；GROMACS 5.1.5 |
 | 宋开元 `#3.1.6` | HLA-DR1（MHC-II）装载抗原肽 | 200 × 100 ns | 20 µs | 四组距离：1200 / 1152 / 807 / 13 个原子对 | 4 个 tIC / 20 ns | 500 | K-centers | 20 ns | 6（PCCA+） | ITS 网格（tICA 10/20/30 ns；微态 500–800）+ 截短 + C-K | MSMBuilder 3.8.0；GROMACS 2019.2 |
 | 郝志强 `#4.2.3`、`#4.2.5` | ApNGT–UDP-Glc 底物加载 | 140 × 100 ns | 14 µs | 配体–蛋白接触（重原子，8 Å） | MSM 用前 2 个 tIC；代表构象选择用前 5 个 tIC；tICA lag 原文未给 | 600 | k-means | 15 ns | 6（PCCA++，另比较 3 态模型） | ITS + C-K | PyEMMA 2.5.7；MSMBuilder 3.8.0（tICA 代表构象选择）；GROMACS（原文未给版本） |
 | 崔晓晨 `#4.2.4` | 胰岛素单体野生型 / 突变型 | 各 70 × 50 ns | 各 3.5 µs | 重原子 N、Cα、C、O、Cβ（DRIDFeaturizer） | 前 2 个 tIC 用于自由能投影；tICA lag 5 ns | 100（野生型）/ 50（突变型） | K-centers | 5 ns | 4（野生型）/ 3（突变型），PCCA+ | ITS 网格 + GMRQ（50 折；微态 50–400） | MSMBuilder 3.8 |
@@ -89,7 +89,7 @@
 ### 4.1 参数与做法（`#2.1.3`、`#2.1.4`、`#3.1.3`、`#3.1.4`）
 
 - MHC-I：三轮偏势 MD，共 241 条 100 ns；3888 个距离对；4 个 tIC；K-centers 500 个微态；PCCA+ 4 个宏观态；MSM lag 20 ns（C-K 与 ITS 网格使用 10/20/30 ns）。
-- gp41：两轮偏势 MD，共 238 条 100 ns；2592 个距离对（NHR Ala533–Leu568 主链 Cα 两两配对）；4 个 tIC；K-centers 500；PCCA+ 6 个宏观态；C-K lag 20 ns。
+- gp41：两轮偏势 MD，共 238 条 100 ns（合计约 23.8 µs，由 238×100 ns 计）；2592 个距离对（NHR Ala533–Leu568 主链 Cα 两两配对）；4 个 tIC；K-centers 500；PCCA+ 6 个宏观态；C-K lag 20 ns。
 - 验证：ITS 网格（10/20/30 ns × 500/600/700/800 微态）、截短数据集（70/80/90/100 ns）、C-K（前 12 个最占微态）。
 - 动力学：10 ms MC 轨迹 + bootstrap 计算 MFPT 与宏观态占比；TPT 提取路径。
 - 软件：MSMBuilder 3.8；GROMACS 5.1.5。
@@ -174,7 +174,7 @@
 
 ### 7.2 原文摘录
 
-> 对于野生型单体和突变型单体，我们通过MSMBuilder3.8软件分别构建了MSM。
+> 对于野型单体和突变型单体，我们通过MSMBuilder3.8软件分别构建了MSM。
 
 > 对突变型和野型体系均模拟了50ns的70条平轨迹，得到的各3.5μs的聚合轨迹于MSM的构建。
 

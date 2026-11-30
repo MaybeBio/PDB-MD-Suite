@@ -122,7 +122,7 @@ report:
   figures: [its, gmrq, ck, tica_projection, fes, network, flux, populations, mfpt]
 ```
 
-HOXD9 体系（`#5.2.4`）把 `run_name` 改掉、特征换成第 5 章的距离对、`n_macrostates: 10`，其余结构相同；论文的 HOXD9 tICA lag 为 1 ns，需相应改 `decomposition.lag_ns`。
+HOXD9 体系（`#5.2.4`）把 `run_name` 改掉、特征换成第 5 章的 dp1–dp7 距离对、`n_macrostates: 10`，其余结构相同；论文 `#5.2.4` 明确写道“设置tICA相关滞后时间为20ns，tICs成分数为4，微观态个数为500”，因此 HOXD9 的 `decomposition.lag_ns` 应为 20 ns。第 5 章另有 300 条 × 100 ns（累计 30 µs）、tICA lag 20 ns 的最终模型。
 
 ---
 
