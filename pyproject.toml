@@ -50,3 +50,8 @@ packages = ["pdb_md"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# ``tests/md`` and ``tests/msm`` both contain ``test_config.py`` (and other
+# shared basenames).  The default "prepend" import mode refuses to collect two
+# same-named modules without ``__init__.py``; importlib mode gives each file a
+# unique module name so ``pytest tests/msm tests/md`` works in one invocation.
+addopts = "--import-mode=importlib"

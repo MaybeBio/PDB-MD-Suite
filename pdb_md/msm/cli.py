@@ -14,7 +14,7 @@ from typing import Dict, Optional, Tuple
 
 import typer
 
-from .config import load_config, write_template
+from .config import _TOPOLOGY_SUFFIXES, load_config, write_template
 from .deps import check_engine
 from .errors import ConfigError, MsmError
 from .plan import (
@@ -124,6 +124,78 @@ def _echo_actions(actions: list) -> None:
         typer.echo("{}: {} — {}".format(action.key, action.decision, action.reason))
 
 
+def _echo_dry_run_preview(cfg) -> None:
+    """Print PBC warnings plus timing/feature estimates for a dry run.
+
+    This is entirely best-effort: when ``mdtraj`` or the inputs are unavailable
+    a short note is printed instead, so a dry run never fails because a preview
+    could not be computed.  Nothing is written and no backend is constructed.
+    """
+
+    from . import io
+
+    for warning in io.pbc_warnings(cfg.input, cfg.root):
+        typer.echo("WARNING: " + warning)
+
+    if io.md is None:
+        typer.echo(
+            "preview: mdtraj is not available; install 'pdb-md[msm]' to report "
+            "timing and feature counts.",
+            err=True,
+        )
+        return
+
+    try:
+        paths = io.resolve_trajectories(cfg.input, cfg.root)
+        top = io.load_topology(cfg.input.topology)
+        meta = io.build_time_meta(cfg.input, cfg.root, top)
+    except MsmError as exc:
+        typer.echo(
+            "preview: timing and feature counts unavailable ({})".format(
+                exc.message
+            ),
+            err=True,
+        )
+        return
+
+    typer.echo(
+        "preview: trajectories={} frames={} total_ns={:.6g}".format(
+            len(paths), sum(meta.frames_per_traj), meta.total_ns
+        )
+    )
+    typer.echo(
+        "preview: dt_ps_effective={:.6g} ps".format(meta.dt_ps_effective)
+    )
+    try:
+        lag_frames = meta.lag_frames(cfg.msm.lag_ns)
+        typer.echo(
+            "preview: msm.lag_ns={} -> lag_frames={}".format(
+                cfg.msm.lag_ns, lag_frames
+            )
+        )
+    except MsmError as exc:
+        typer.echo(
+            "preview: lag_frames unavailable ({})".format(exc.message), err=True
+        )
+
+    try:
+        from .features import build_feature_blocks
+
+        reference = None
+        if any(block.kind == "rmsd" for block in cfg.features):
+            reference = io.load_first_frame(paths, top)
+        blocks = build_feature_blocks(cfg, top, reference=reference)
+        total = sum(_estimate_block_columns(block, top) for block in blocks)
+        typer.echo(
+            "preview: estimated feature columns={}".format(total)
+        )
+    except MsmError as exc:
+        typer.echo(
+            "preview: feature estimate unavailable ({})".format(exc.message),
+            err=True,
+        )
+
+
 @msm_app.command("init")
 def init_cmd(
     output: Path = typer.Option("msm.yaml", "--output", "-o", help="Path to write."),
@@ -146,8 +218,13 @@ def init_cmd(
 
 
 @msm_app.command("doctor")
-def doctor_cmd():
-    """Report which optional MSM engines are available."""
+def doctor_cmd(
+    config: Optional[Path] = typer.Argument(
+        None,
+        help="Optional path to msm.yaml for run-specific handoff checks.",
+    ),
+):
+    """Report optional MSM engines and, given a config, run handoff checks."""
 
     statuses = [check_engine(name) for name in _ENGINES]
 
@@ -161,12 +238,134 @@ def doctor_cmd():
         )
 
     missing = [s.name for s in statuses if s.name in _REQUIRED and not s.available]
+    code = 0
     if missing:
         typer.echo(
             "ERROR: required engine(s) unavailable: " + ", ".join(missing),
             err=True,
         )
-        raise typer.Exit(code=1)
+        code = 1
+
+    if config is not None:
+        try:
+            config_code = _doctor_config(config)
+        except MsmError as exc:
+            typer.echo(exc.render(), err=True)
+            # ``doctor`` reports every configuration/preflight/backend failure
+            # as exit code 1; warnings alone never fail.
+            raise typer.Exit(1)
+        if config_code and not code:
+            code = 1
+
+    if code:
+        raise typer.Exit(code)
+
+
+def _estimate_block_columns(block, top) -> int:
+    """Estimate the number of feature columns one resolved block contributes.
+
+    Distances/explicit and min-mode blocks carry one entry per feature in
+    ``pairs``; RMSD yields one column; dihedrals are estimated from the residue
+    count; contacts are bounded by the number of inter-residue pairs (the
+    actual cutoff-filtered count can be smaller).
+    """
+
+    if block.kind == "rmsd":
+        return 1
+    if block.kind == "dihedrals":
+        return max(0, 2 * (int(getattr(top, "n_residues", 0)) - 1))
+    if block.kind == "contacts":
+        from .features import _residue_pairs_from_groups
+
+        group_pairs = block.meta.get("group_pairs", ())
+        return len(_residue_pairs_from_groups(top, group_pairs))
+    return len(block.pairs)
+
+
+def _doctor_config(config: Path) -> int:
+    """Run the config-specific part of ``doctor`` and return an exit code.
+
+    The engine table has already been printed by :func:`doctor_cmd`; this
+    reports the topology suffix, PBC warnings, trajectory/time metadata and an
+    estimated feature count.  Missing optional pieces are reported cleanly and
+    only a genuine config/preflight error yields a non-zero code.
+    """
+
+    from . import io
+
+    cfg = load_config(config)
+    typer.echo("")
+    typer.echo("Configuration: {}".format(config))
+
+    suffix = cfg.input.topology.suffix.lower()
+    if suffix in _TOPOLOGY_SUFFIXES:
+        typer.echo("Topology suffix: {} (ok)".format(suffix))
+    else:
+        typer.echo(
+            "ERROR: unsupported topology suffix {!r}; mdtraj cannot read it "
+            "(expected one of {})".format(
+                suffix or "<none>", ", ".join(sorted(_TOPOLOGY_SUFFIXES))
+            ),
+            err=True,
+        )
+        return 1
+
+    for warning in io.pbc_warnings(cfg.input, cfg.root):
+        typer.echo("WARNING: " + warning)
+
+    if io.md is None:
+        typer.echo(
+            "mdtraj is not available; skipping trajectory and feature checks."
+        )
+        typer.echo(
+            "Install the MSM extras to enable them: pip install 'pdb-md[msm]'"
+        )
+        return 0
+
+    try:
+        paths = io.resolve_trajectories(cfg.input, cfg.root)
+        top = io.load_topology(cfg.input.topology)
+        meta = io.build_time_meta(cfg.input, cfg.root, top)
+    except MsmError as exc:
+        typer.echo(exc.render(), err=True)
+        return 1
+
+    typer.echo("Trajectories: {}".format(len(paths)))
+    typer.echo("Frames: {}".format(sum(meta.frames_per_traj)))
+    typer.echo("Total time: {:.6g} ns".format(meta.total_ns))
+    typer.echo("dt_ps_effective: {:.6g} ps".format(meta.dt_ps_effective))
+
+    try:
+        lag_frames = meta.lag_frames(cfg.msm.lag_ns)
+        typer.echo(
+            "msm lag: {} ns -> {} frames".format(cfg.msm.lag_ns, lag_frames)
+        )
+    except MsmError as exc:
+        typer.echo(exc.render(), err=True)
+        return 1
+
+    try:
+        from .features import build_feature_blocks
+
+        reference = None
+        if any(block.kind == "rmsd" for block in cfg.features):
+            reference = io.load_first_frame(paths, top)
+        blocks = build_feature_blocks(cfg, top, reference=reference)
+    except MsmError as exc:
+        typer.echo(exc.render(), err=True)
+        return 1
+
+    total = 0
+    for block in blocks:
+        columns = _estimate_block_columns(block, top)
+        total += columns
+        typer.echo(
+            "  {}: {} estimated columns ({})".format(
+                block.name, columns, block.kind
+            )
+        )
+    typer.echo("Estimated feature columns: {}".format(total))
+    return 0
 
 
 def _run_pipeline(
@@ -221,6 +420,7 @@ def _run_pipeline(
             typer.echo("{}: {} — {}".format(key, decision, reason))
             if decision == "run":
                 ran.add(key)
+        _echo_dry_run_preview(cfg)
         return 0
 
     if not stages:

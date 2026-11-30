@@ -180,6 +180,52 @@ def resolve_trajectories(cfg: InputConfig, root: Path) -> List[Path]:
     return sorted(matches)
 
 
+def pbc_warnings(cfg: InputConfig, root: Path) -> List[str]:
+    """Return human-readable warnings about periodic-boundary handling.
+
+    Two situations warrant a warning:
+
+    * ``input.pbc_state == "raw"`` -- the caller knows the coordinates are
+      still periodic and featurization would measure across periodic images.
+    * a configured trajectory lives under a ``06_prod`` directory -- that is
+      the raw production output of a ``pdb-md md`` run, which is not made whole
+      or centered yet.
+
+    Patterns are resolved against ``root`` without requiring a match, so this
+    is safe to call during preflight (and in ``--dry-run``) before the input
+    files exist.  The offending path is included in the message for warnings
+    caused by trajectories.
+    """
+
+    warnings: List[str] = []
+
+    if cfg.pbc_state == "raw":
+        warnings.append(
+            "PBC: input.pbc_state is 'raw'; trajectories must be made whole "
+            "and centered (e.g. by md 07_pbc) before MSM featurization"
+        )
+
+    base = Path(root)
+    seen = set()
+    for pattern in cfg.trajectories:
+        candidate = Path(pattern)
+        resolved = candidate if candidate.is_absolute() else base / candidate
+        if "06_prod" not in candidate.parts and "06_prod" not in resolved.parts:
+            continue
+        text = resolved.as_posix()
+        if text in seen:
+            continue
+        seen.add(text)
+        warnings.append(
+            "PBC: trajectory {} is under 06_prod; production output is still "
+            "periodic -- use 07_pbc (or set pbc_state: corrected) instead".format(
+                text
+            )
+        )
+
+    return warnings
+
+
 def _time_scale(time_unit: str) -> float:
     """Return the factor converting the input time unit to picoseconds."""
 
