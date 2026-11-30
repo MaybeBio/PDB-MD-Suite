@@ -180,6 +180,36 @@ def resolve_trajectories(cfg: InputConfig, root: Path) -> List[Path]:
     return sorted(matches)
 
 
+def _glob_without_raising(pattern: str, base: Path) -> List[Path]:
+    """Expand one trajectory pattern without ever raising, plus a recursive scan.
+
+    The caller also checks the literal resolved path, so a trajectory that does
+    not exist yet is still considered.  This helper adds the files the pattern
+    actually matches and, for relative patterns, the same pattern found
+    anywhere below ``base``.  The recursive companion is what catches replicas
+    nested under ``06_prod`` when the configured pattern is written relative to
+    a higher run-tree directory (for example ``rep*/*.xtc``).
+    """
+
+    candidate = Path(pattern)
+    if candidate.is_absolute():
+        searches = [(candidate.parent, candidate.name)]
+    else:
+        searches = [(base, pattern)]
+        if not pattern.startswith("**/"):
+            searches.append((base, "**/" + pattern))
+
+    matches = set()
+    for directory, search in searches:
+        try:
+            matches.update(directory.glob(search))
+        except OSError:
+            # Unreadable directories must not turn a warning check into an
+            # error; the literal-path fallback still runs in the caller.
+            continue
+    return sorted(matches)
+
+
 def pbc_warnings(cfg: InputConfig, root: Path) -> List[str]:
     """Return human-readable warnings about periodic-boundary handling.
 
@@ -191,10 +221,11 @@ def pbc_warnings(cfg: InputConfig, root: Path) -> List[str]:
       the raw production output of a ``pdb-md md`` run, which is not made whole
       or centered yet.
 
-    Patterns are resolved against ``root`` without requiring a match, so this
-    is safe to call during preflight (and in ``--dry-run``) before the input
-    files exist.  The offending path is included in the message for warnings
-    caused by trajectories.
+    Each pattern is checked both literally (so a path that does not exist yet
+    is still caught) and by non-raising glob expansion (so wildcard patterns
+    that select files below ``06_prod`` are caught).  Wildcard expansion never
+    raises on an empty match or an unreadable directory.  The offending path is
+    included in the message for warnings caused by trajectories.
     """
 
     warnings: List[str] = []
@@ -209,19 +240,19 @@ def pbc_warnings(cfg: InputConfig, root: Path) -> List[str]:
     seen = set()
     for pattern in cfg.trajectories:
         candidate = Path(pattern)
-        resolved = candidate if candidate.is_absolute() else base / candidate
-        if "06_prod" not in candidate.parts and "06_prod" not in resolved.parts:
-            continue
-        text = resolved.as_posix()
-        if text in seen:
-            continue
-        seen.add(text)
-        warnings.append(
-            "PBC: trajectory {} is under 06_prod; production output is still "
-            "periodic -- use 07_pbc (or set pbc_state: corrected) instead".format(
-                text
+        literal = candidate if candidate.is_absolute() else base / candidate
+        for resolved in [literal] + _glob_without_raising(pattern, base):
+            if "06_prod" not in resolved.parts:
+                continue
+            text = resolved.as_posix()
+            if text in seen:
+                continue
+            seen.add(text)
+            warnings.append(
+                "PBC: trajectory {} is under 06_prod; production output is "
+                "still periodic -- use 07_pbc (or set pbc_state: corrected) "
+                "instead".format(text)
             )
-        )
 
     return warnings
 

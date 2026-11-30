@@ -106,15 +106,62 @@ def _write_complete_yaml(root, name="complete.yaml"):
 
 
 def test_doctor_warns_on_raw_prod_trajectory(tmp_path):
+    pytest.importorskip("mdtraj")
     cfg = _write_minimal_yaml(tmp_path, trajectories=["06_prod/rep1/x.xtc"])
 
     r = _run("msm", "doctor", str(cfg))
 
     assert "PBC" in r.stdout
     assert "06_prod" in r.stdout
+    # The config is valid but its inputs do not exist: that is a preflight
+    # failure, which doctor reports as exit code 1.
+    assert r.returncode == 1
     # A missing trajectory/topology must be reported as an error, never a
     # Python traceback.
     assert "Traceback" not in r.stderr
+
+
+@pytest.mark.parametrize("pattern", ["**/*.xtc", "rep*/*.xtc"])
+def test_pbc_warnings_expands_globs(tmp_path, pattern):
+    """A wildcard selecting files below 06_prod must raise a warning."""
+
+    from pdb_md.msm.config import InputConfig
+    from pdb_md.msm.io import pbc_warnings
+
+    target = tmp_path / "06_prod" / "rep1" / "x.xtc"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"x")
+
+    cfg = InputConfig(
+        topology=tmp_path / "top.pdb",
+        trajectories=(pattern,),
+        pbc_state="corrected",
+    )
+
+    warnings = pbc_warnings(cfg, tmp_path)
+
+    assert any(
+        "PBC" in warning and "06_prod" in warning for warning in warnings
+    ), warnings
+
+
+def test_pbc_warnings_flags_raw_state(tmp_path):
+    """``pbc_state: raw`` warns even when no trajectory is under 06_prod."""
+
+    from pdb_md.msm.config import InputConfig
+    from pdb_md.msm.io import pbc_warnings
+
+    cfg = InputConfig(
+        topology=tmp_path / "top.pdb",
+        trajectories=("traj_*.xtc",),
+        pbc_state="raw",
+    )
+
+    warnings = pbc_warnings(cfg, tmp_path)
+
+    assert any(
+        "PBC" in warning and "raw" in warning for warning in warnings
+    ), warnings
 
 
 def test_doctor_degrades_without_mdtraj(tmp_path, monkeypatch, capsys):
