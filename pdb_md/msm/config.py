@@ -31,7 +31,7 @@ _FEATURE_KINDS = frozenset({"distances", "contacts", "dihedrals", "rmsd"})
 _ENGINE_NAMES = frozenset({"auto", "deeptime", "pyemma", "msmbuilder"})
 _PBC_STATES = frozenset({"corrected", "raw", "unknown"})
 _TIME_UNITS = frozenset({"auto", "ps", "ns"})
-_DECOMPOSITION_METHODS = frozenset({"tica", "pca"})
+_DECOMPOSITION_METHODS = frozenset({"tica"})
 _CLUSTER_METHODS = frozenset({"kcenters", "kmeans"})
 _CONNECTIVITIES = frozenset({"largest", "error"})
 _MACRO_METHODS = frozenset({"pcca+"})
@@ -591,7 +591,15 @@ def _parse_decomposition(raw: Any, errors: List[str]) -> DecompositionConfig:
     method = _as_str(
         m.get("method", "tica"), "decomposition.method", errors, default="tica"
     )
-    _check_enum(method, _DECOMPOSITION_METHODS, "decomposition.method", errors)
+    if method == "pca":
+        # The pipeline only ever calls ``backend.tica``; advertising PCA would
+        # silently run tICA.  Reject it explicitly until PCA is implemented.
+        errors.append(
+            'decomposition.method: only "tica" is implemented in v1 '
+            '(got "pca")'
+        )
+    else:
+        _check_enum(method, _DECOMPOSITION_METHODS, "decomposition.method", errors)
     dim = _as_int(m.get("dim", 4), "decomposition.dim", errors, default=4)
     if dim < 1:
         errors.append("decomposition.dim must be >= 1 (got {})".format(dim))
@@ -726,13 +734,21 @@ def _parse_report(raw: Any, errors: List[str]) -> ReportConfig:
     m = _as_mapping(raw, "report", errors)
     _unknown_keys(m, frozenset({"formats", "figures"}), "report", errors)
     defaults = ReportConfig()
+    formats = _as_str_tuple(
+        m.get("formats", defaults.formats),
+        "report.formats",
+        errors,
+        default=defaults.formats,
+    )
+    for value in formats:
+        if value != "md":
+            errors.append(
+                "report.formats: only \"md\" is implemented in v1 (got {!r})".format(
+                    value
+                )
+            )
     return ReportConfig(
-        formats=_as_str_tuple(
-            m.get("formats", defaults.formats),
-            "report.formats",
-            errors,
-            default=defaults.formats,
-        ),
+        formats=formats,
         figures=_as_str_tuple(
             m.get("figures", defaults.figures),
             "report.figures",

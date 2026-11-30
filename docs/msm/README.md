@@ -72,6 +72,7 @@ pdb-md msm status .
 pdb-md msm run msm.yaml --only featurize
 pdb-md msm run msm.yaml --from cluster --to macro
 pdb-md msm stage build msm.yaml
+pdb-md msm report msm.yaml          # 等价于 msm stage report
 ```
 
 ---
@@ -89,7 +90,7 @@ pdb-md msm stage build msm.yaml
 | `tpt` | `tpt.source/sink` | `tpt/fluxes.csv`、`pathways.json`、`mfpt.npy` |
 | `report` | `report.formats/figures` | `report/report.md`、`report/*.png` |
 
-固定顺序：`featurize → tica → cluster → build → validate → macro → tpt → report`。上游输入哈希不变时自动 SKIP；`--force` 强制重跑。
+固定顺序：`featurize → tica → cluster → build → validate → macro → tpt → report`。上游输入哈希不变时自动 SKIP；`--force` 强制重跑。`report.formats` 在 v1 只接受 `[md]`（Markdown 报告）；`html` 会被配置校验拒绝，matplotlib 缺失时仍会写 `report.md` 并跳过 PNG。
 
 ---
 
@@ -106,12 +107,13 @@ input:
   pbc_state: corrected
   stride: 10
 features:
-  - name: contacts
+  - name: protein_dna_min
     kind: distances
     mode: min
     selections:
-      - {name: protein, selection: "protein and name CA"}
-    pairs: [[protein, protein]]
+      - {name: protein_ca, selection: "protein and name CA"}
+      - {name: nucleic_c1, selection: "nucleic and name C1'"}
+    pairs: [[protein_ca, nucleic_c1]]
 decomposition:
   method: tica
   dim: 4
@@ -130,7 +132,7 @@ msm:
 ## `pdb-md fes`（增强采样后处理）
 
 ```bash
-# 普通 metadynamics：写偏置面
+# 普通 metadynamics：写偏置面（v1 只接受 PLUMED HILLS，不接受 COLVAR）
 pdb-md fes metad --hills HILLS --out fes/ --temp 310
 
 # WT-MetaD：额外写 F = -V·γ/(γ-1)
@@ -144,6 +146,16 @@ pdb-md fes wham --windows windows/ --out wham/
 ```
 
 方法学与公式说明见 [`00-methodology.md`](00-methodology.md) 第 11 节；常见错误见 [`03-pitfalls.md`](03-pitfalls.md)。
+
+`fes metad` 在 v1 只解析 PLUMED `HILLS` 文件，**不接受 `--colvar`**；带偏置列的 `COLVAR` 请走 `fes reweight`。
+
+---
+
+## 依赖与许可证
+
+- **核心 `pdb-md`**：BSD-3-Clause（见仓库根目录 `LICENSE`）。
+- **deeptime**（LGPL-3.0）与 **mdtraj**（LGPL-2.1）：`msm` extra 的可选运行时依赖，本仓库**不 vendored、不复制其源码**；不安装时核心功能不受影响，`pdb-md msm` 会给出安装提示。
+- **PyEMMA**（LGPL-3.0）与 **MSMBuilder**（LGPL-2.1+）：可选的论文工具链后端，只在使用 `engine.name: pyemma` / `msmbuilder` 时按需导入，同样不随本仓库分发。
 
 ---
 

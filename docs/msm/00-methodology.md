@@ -21,7 +21,7 @@
 featurize → tica → cluster → build → validate → macro → tpt → report
 ```
 
-其中 `tpt` 只有在 `msm.yaml` 写了 `tpt.source` / `tpt.sink` 时才启用；`macro` 在 `tpt` 启用时必须给出 `n_macrostates`。
+其中 `tpt` 只有在 `msm.yaml` 写了 `tpt.source` / `tpt.sink` 时才启用。`tpt` 启用时 `macro.n_macrostates` 必须有值；省略整个 `macro:` 段会采用默认值 7（这是合法配置），只有显式写 `n_macrostates: null` 才会被拒绝。
 
 | 阶段 | 目的 | 主要产物（相对 `workdir`） | 单阶段命令 |
 |---|---|---|---|
@@ -170,7 +170,7 @@ pdb-md msm stage featurize msm.yaml
 ### 关键参数与论文取值
 
 - **论文原文**：王灵燕 4 个 tICs、tICA lag 20 ns；宋开元 4 个 tICs、20 ns；田佳琪 4 个 tICs、ppGalNAc-T2 与 TDG 的 tICA lag 均为 20 ns（TDG 的 MSM lag 为 30 ns）；林梦娜 4 个 tICs；郝志强先投影到前 5 个 tIC 选代表构象，最终 MSM 用前 2 个 tIC、MSM lag 15 ns；崔晓晨 tICA lag 在 5/10/15 ns 中选 5 ns。
-- **本模块**：`decomposition.method: tica | pca`，`dim` 默认 4，`lag_ns` 默认 20。`pca` 走同一降维接口但不使用时滞。tICA 的 lag 与 MSM 的 `msm.lag_ns` 是两个独立参数。
+- **本模块**：`decomposition.method` 在 v1 **只支持 `tica`**；`pca` 会被配置校验拒绝并提示 `only "tica" is implemented in v1`（后端只实现了 tICA 路径）。`dim` 默认 4，`lag_ns` 默认 20。tICA 的 lag 与 MSM 的 `msm.lag_ns` 是两个独立参数。
 
 ### 检查方法
 
@@ -504,7 +504,7 @@ pdb-md msm stage tpt msm.yaml
 ### 输入 / 输出（文件与格式）
 
 - **metadynamics**：
-  - 输入：PLUMED `HILLS` 文件，列约定为 `time, cv1[, cv2], sigma1[, sigma2], height[, biasf]`。
+  - 输入：PLUMED `HILLS` 文件，列约定为 `time, cv1[, cv2], sigma1[, sigma2], height[, biasf]`。**v1 的 `fes metad` 只接受 HILLS，不接受 COLVAR**；COLVAR 必须用 `fes reweight`。
   - 输出：`bias_surface.csv`（偏置势网格）；给出 `--bias-factor γ>1` 时另写 `fes.csv`。
 - **reweight**：
   - 输入：PLUMED `COLVAR` 文件（`#! FIELDS` 头）、偏置列名/索引、温度、CV 列、直方图范围。
@@ -551,7 +551,7 @@ pdb-md msm stage tpt msm.yaml
 ### 对应 CLI 命令与产物
 
 ```bash
-# 1) 普通 metadynamics：只写偏置面
+# 1) 普通 metadynamics：只写偏置面（v1 仅 HILLS）
 pdb-md fes metad --hills HILLS --out fes/ --temp 310
 
 # 2) WT-MetaD：额外写 F = -V·γ/(γ-1)
@@ -584,7 +584,7 @@ pdb-md fes wham --windows windows/ --out wham/
 ### 关键参数与论文取值
 
 - **论文原文**：论文通常把 ITS、GMRQ、C-K、自由能投影、宏观态网络与 MFPT 作为标准图。
-- **本模块**：`report.formats` 目前为 `[md]`；图为 best-effort，matplotlib 缺失时不会让整个运行失败。报告中的 `pbc_state` 原样记录，不会替你判断轨迹是否真的已校正。
+- **本模块**：`report.formats` 在 v1 **只接受 `["md"]`**（会输出 Markdown；`html` 会被配置校验拒绝）；图为 best-effort，matplotlib 缺失时不会让整个运行失败：`report.md` 仍写出全部固定章节，并在 Figures 段注明 `figures skipped: matplotlib not installed`，不生成 PNG。报告中的 `pbc_state` 原样记录，不会替你判断轨迹是否真的已校正。
 
 ### 检查方法
 
@@ -615,7 +615,7 @@ pdb-md msm stage report msm.yaml
 |---|---|---|---|
 | 轨迹 | 100 ns × 200–250 条 | 由用户提供 | 模块不产生轨迹 |
 | 特征 | 距离对 / 接触 / 重原子坐标 | 距离、接触、二面角、RMSD | 不支持笛卡尔坐标特征 |
-| tICA | 4 个 tIC，lag 5–20 ns | `dim: 4`, `lag_ns: 20` | `pca` 也可选 |
+| tICA | 4 个 tIC，lag 5–20 ns | `dim: 4`, `lag_ns: 20` | v1 仅 tICA（`pca` 被拒绝） |
 | 聚类 | K-centers，500 微态 | `kcenters`, 500 | 仓库内确定性实现 |
 | MSM lag | 5–30 ns | 20 ns | 必须用 ITS/C-K 复核 |
 | 宏观态 | PCCA+/PCCA++，3–9 个 | `pcca+`，用户给 `n_macrostates` | 数量主观 |

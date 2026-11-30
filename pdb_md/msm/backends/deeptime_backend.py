@@ -1,5 +1,9 @@
 """deeptime implementation of the :class:`~pdb_md.msm.backends.base.Backend`.
 
+License: deeptime is an optional runtime dependency distributed under
+LGPL-3.0; it is imported lazily and is never vendored or copied into this
+repository.  The core ``pdb-md`` package remains BSD-3-Clause.
+
 deeptime is an optional dependency of the ``msm`` extra.  This module therefore
 imports only numpy at module scope and imports deeptime inside each method, so
 ``import pdb_md.msm.backends`` never requires deeptime.  When the import fails,

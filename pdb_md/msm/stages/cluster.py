@@ -96,9 +96,12 @@ class ClusterStage:
         meta = {
             "method": cfg.cluster.method,
             "n_microstates": int(cfg.cluster.n_microstates),
+            "n_centers": int(centers.shape[0]),
             "seed": int(cfg.seed),
             "lag_frames": int(tica_meta["lag_frames"]),
             "dim": int(tica_meta["dim"]),
+            "backend": getattr(ctx.backend, "name", None),
+            "backend_version": getattr(ctx.backend, "version", None),
         }
         (cluster_root / "meta.json").write_text(
             json.dumps(meta, indent=2) + "\n"

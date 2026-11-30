@@ -49,6 +49,21 @@ def test_well_tempered_metadynamics_formula():
     assert "-V/(1+γ)" not in text
 
 
+def test_license_disclosure_names_optional_lgpl_dependencies():
+    text = read("README.md")
+    assert "LGPL" in text
+    for name in ("deeptime", "mdtraj", "PyEMMA", "MSMBuilder"):
+        assert name in text
+
+
+def test_docs_do_not_advertise_pca_or_metad_colvar():
+    for name in DOC_NAMES:
+        text = read(name)
+        assert "tica | pca" not in text
+    methodology = read("00-methodology.md")
+    assert "只接受 HILLS" in methodology
+
+
 def _check_ignore(path):
     return subprocess.run(
         ["git", "check-ignore", path],

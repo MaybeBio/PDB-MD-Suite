@@ -10,14 +10,15 @@ Stage modules never import one another: ``build_stages`` receives a
 ``factories`` mapping (stage key -> factory) so the CLI can wire them up.
 """
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Protocol, Tuple
 
 from .config import MsmRunConfig
 from .deps import AUTO_ENGINE, check_engine
-from .errors import ConfigError
-from .state import MsmState
+from .errors import ConfigError, PreflightError
+from .state import MsmState, sha256_text
 
 #: Fixed pipeline order; independent of which stages are registered.
 _STAGE_PLAN: Tuple[str, ...] = (
@@ -142,6 +143,27 @@ def _artifact_missing(artifact: str, root: Path) -> bool:
     return not path.exists()
 
 
+def engine_digest(cfg: MsmRunConfig) -> str:
+    """Return a stable digest of the selected engine identity.
+
+    Every stage hash comparison combines this with the stage's own input hash,
+    so changing ``engine.name`` (or the interpreter) invalidates all downstream
+    stages even when their artifacts are otherwise unchanged.
+    """
+
+    payload = json.dumps(
+        {"name": cfg.engine.name, "python": cfg.engine.python},
+        sort_keys=True,
+    )
+    return sha256_text(payload)
+
+
+def _combined_hash(stage: Stage, cfg: MsmRunConfig, root: Path) -> str:
+    """Combine a stage's input hash with the engine identity digest."""
+
+    return sha256_text(stage.input_hash(cfg, root) + engine_digest(cfg))
+
+
 def compute_actions(
     stages: List[Stage],
     state: MsmState,
@@ -176,7 +198,7 @@ def compute_actions(
             actions.append(Action(stage.key, "run", "not done"))
             continue
 
-        current_hash = stage.input_hash(cfg, root)
+        current_hash = _combined_hash(stage, cfg, root)
         if record.input_hash != current_hash:
             actions.append(Action(stage.key, "run", "input changed"))
             continue
@@ -241,6 +263,7 @@ def execute(
     root = Path(root)
     log_dir = Path(log_dir)
     by_key = {action.key: action for action in actions}
+    by_stage = {stage.key: stage for stage in stages}
 
     _record_tools(state, cfg)
     state.save()
@@ -249,13 +272,33 @@ def execute(
     log_ready = False
     for stage in stages:
         action = by_key.get(stage.key)
-        scheduled = action is not None and action.decision == "run"
+        # Stages passed only as dependency context (for example the full built
+        # list behind ``msm stage``) have no action and must not be run.
+        if action is None:
+            continue
+        scheduled = action.decision == "run"
         if not scheduled and not any(dep in ran for dep in stage.deps):
             continue
+        for dep_key in stage.deps:
+            dep = by_stage.get(dep_key)
+            if dep is None:
+                # Not part of this invocation's stage list; no artifact list is
+                # available to check.
+                continue
+            missing_upstream = [
+                Path(artifact)
+                for artifact in dep.artifacts(cfg, root)
+                if not Path(artifact).exists()
+            ]
+            if missing_upstream:
+                raise PreflightError(
+                    "stage {} requires upstream {}; run it first or use "
+                    "--from".format(stage.key, dep_key)
+                )
         if not log_ready:
             log_dir.mkdir(parents=True, exist_ok=True)
             log_ready = True
-        input_hash = stage.input_hash(cfg, root)
+        input_hash = _combined_hash(stage, cfg, root)
         state.mark_running(stage.key, input_hash)
         state.save()
         ctx = StageContext(

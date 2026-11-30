@@ -22,11 +22,17 @@ import numpy as np
 
 from ..config import MsmRunConfig
 from ..errors import PreflightError
-from ..features import FeatureManifest, build_feature_blocks, compute_block
+from ..features import (
+    FeatureManifest,
+    build_feature_blocks,
+    compute_block,
+    manifest_entry,
+)
 from ..io import (
     TimeMeta,
     _require_mdtraj,
     build_time_meta,
+    check_topology_matches,
     load_first_frame,
     load_topology,
     resolve_trajectories,
@@ -97,13 +103,17 @@ class FeaturizeStage:
         mdtraj = _require_mdtraj()
 
         top = load_topology(cfg.input.topology)
+        paths = resolve_trajectories(cfg.input, root)
+        first_frame = load_first_frame(paths, top)
+        # Reject a structure/trajectory atom-order mismatch before writing any
+        # block: a mismatch silently mislabels every distance feature.
+        check_topology_matches(top, first_frame)
         reference = None
         if any(block.kind == "rmsd" for block in cfg.features):
-            reference = load_first_frame(resolve_trajectories(cfg.input, root), top)
+            reference = first_frame
 
         blocks = build_feature_blocks(cfg, top, reference=reference)
         time_meta = build_time_meta(cfg.input, root, top)
-        paths = resolve_trajectories(cfg.input, root)
 
         per_block: List[List[np.ndarray]] = [[] for _ in blocks]
         stride = max(int(cfg.input.stride), 1)
@@ -161,13 +171,12 @@ class FeaturizeStage:
             n_features = int(data.shape[1])
             np.save(features_root / "{}.npy".format(block.name), data)
             manifest_blocks.append(
-                {
-                    "name": block.name,
-                    "kind": block.kind,
-                    "start": offset,
-                    "stop": offset + n_features,
-                    "n_features": n_features,
-                }
+                manifest_entry(
+                    block,
+                    start=offset,
+                    stop=offset + n_features,
+                    n_features=n_features,
+                )
             )
             offset += n_features
 

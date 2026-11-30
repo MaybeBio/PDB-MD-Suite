@@ -222,3 +222,23 @@ def test_integer_pair_endpoints_rejected_outside_explicit_mode(tmp_path):
     )
     with pytest.raises(ConfigError, match="must be a string"):
         load_config(cfg)
+
+
+def test_pca_decomposition_method_is_rejected(tmp_path):
+    cfg = write_minimal_yaml(tmp_path, decomposition={"method": "pca"})
+    with pytest.raises(ConfigError, match='only "tica" is implemented in v1'):
+        load_config(cfg)
+
+
+def test_html_report_format_is_rejected(tmp_path):
+    cfg = write_minimal_yaml(tmp_path, report={"formats": ["html"]})
+    with pytest.raises(ConfigError, match='only "md" is implemented in v1'):
+        load_config(cfg)
+
+
+def test_template_declares_tica_only(tmp_path):
+    from pdb_md.msm.config import _TEMPLATE_PATH
+
+    text = _TEMPLATE_PATH.read_text()
+    assert "tica | pca" not in text
+    assert "tICA only" in text

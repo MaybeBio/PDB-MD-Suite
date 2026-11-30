@@ -50,7 +50,7 @@ features:
   #   reference: frame0
 
 decomposition:
-  method: tica               # tica | pca
+  method: tica               # v1 supports tICA only (pca is rejected)
   dim: 4
   lag_ns: 20.0
 

@@ -188,7 +188,15 @@ def remap_dtrajs(
 
     remapped: List[np.ndarray] = []
     for dtraj in arrays:
-        remapped.extend(_split_at_missing(lookup[dtraj]))
+        # Negative frames (unassigned) must stay -1 and split the trajectory.
+        # Indexing ``lookup`` directly would fold -1 into ``lookup[-1]`` (the
+        # last state) and silently reinterpret dropped frames.
+        if lookup.size:
+            safe = lookup[np.clip(dtraj, 0, lookup.size - 1)]
+        else:  # pragma: no cover - n_states >= 1 is enforced upstream
+            safe = np.full(dtraj.shape, -1, dtype=np.intp)
+        mapped = np.where(dtraj < 0, -1, safe)
+        remapped.extend(_split_at_missing(mapped))
     return remapped
 
 

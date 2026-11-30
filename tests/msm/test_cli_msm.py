@@ -1,5 +1,7 @@
 """Tests for the optional ``pdb-md msm`` command group."""
 
+import json
+import shutil
 import subprocess
 import sys
 
@@ -8,7 +10,9 @@ import typer
 
 from pdb_md.msm import cli as msm_cli
 from pdb_md.msm.config import load_config
-from pdb_md.msm.errors import ConfigError
+from pdb_md.msm.deps import EngineStatus
+from pdb_md.msm.errors import ConfigError, PreflightError
+from pdb_md.msm.plan import engine_digest
 from pdb_md.msm.state import MsmState, sha256_text
 
 ENGINES = ("deeptime", "mdtraj", "matplotlib", "pyemma", "msmbuilder")
@@ -118,7 +122,11 @@ def test_dry_run_propagates_upstream_rerun(tmp_path, monkeypatch, capsys):
 
     state = MsmState.load(cfg.root / "state.json", cfg.run_name)
     state.mark_done("featurize", sha256_text("a-v0"), [cfg.root / "a.npy"])
-    state.mark_done("tica", sha256_text("b"), [cfg.root / "b.npy"])
+    state.mark_done(
+        "tica",
+        sha256_text(b.input_hash(cfg, cfg.root) + engine_digest(cfg)),
+        [cfg.root / "b.npy"],
+    )
     state.save()
     before = (cfg.root / "state.json").read_text()
 
@@ -232,3 +240,142 @@ def test_stage_without_registered_stages_errors(tmp_path, monkeypatch):
     with pytest.raises(typer.Exit) as excinfo:
         msm_cli.stage_cmd("featurize", config)
     assert excinfo.value.exit_code == 2
+
+
+def test_real_run_only_prints_pbc_warning(toy_traj, monkeypatch, capsys):
+    pytest.importorskip("mdtraj")
+    pytest.importorskip("yaml")
+    prod = toy_traj.root / "06_prod" / "rep1"
+    prod.mkdir(parents=True)
+    shutil.copy(toy_traj.paths[0], prod / "traj.xtc")
+
+    config = toy_traj.root / "prod.yaml"
+    config.write_text(
+        "schema_version: 1\n"
+        "run_name: prod_run\n"
+        "workdir: .\n"
+        "input:\n"
+        "  topology: top.pdb\n"
+        '  trajectories: ["06_prod/rep1/*.xtc"]\n'
+        "  pbc_state: corrected\n"
+        "features:\n"
+        "  - name: d\n"
+        "    kind: distances\n"
+        "    mode: explicit\n"
+        "    pairs: [[0, 1], [1, 2]]\n"
+    )
+    monkeypatch.setattr(msm_cli, "_build_backend", lambda cfg: None)
+
+    code = msm_cli._run_pipeline(
+        config, False, False, None, None, "featurize", False
+    )
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "PBC" in out and "06_prod" in out
+    assert (toy_traj.root / "features/manifest.json").is_file()
+
+
+def test_run_records_seed_in_state(tmp_path, monkeypatch):
+    config = _minimal_config(tmp_path)
+    config.write_text(config.read_text().replace("seed: 0", "seed: 42", 1))
+    stage = _ChainStage("featurize", (), "f", "f.npy")
+    monkeypatch.setattr(
+        msm_cli,
+        "stage_factories",
+        lambda: {"featurize": lambda cfg: stage},
+    )
+    monkeypatch.setattr(msm_cli, "_build_backend", lambda cfg: None)
+
+    assert (
+        msm_cli._run_pipeline(
+            config, False, False, None, None, "featurize", False
+        )
+        == 0
+    )
+    state = json.loads((tmp_path / "state.json").read_text())
+    assert state["seed"] == 42
+
+
+def test_stage_cluster_without_upstream_is_preflight_error(
+    tmp_path, monkeypatch, capsys
+):
+    config = _minimal_config(tmp_path)
+    monkeypatch.setattr(msm_cli, "_build_backend", lambda cfg: None)
+
+    with pytest.raises(typer.Exit) as excinfo:
+        msm_cli.stage_cmd("cluster", config)
+
+    # PreflightError's documented exit code (3, matching ``pdb-md md``); the
+    # point is a clean upstream error rather than a FileNotFoundError.
+    assert excinfo.value.exit_code == PreflightError.exit_code
+    err = capsys.readouterr().err
+    assert "requires upstream" in err
+    assert "tica" in err
+    assert "FileNotFoundError" not in err
+
+
+def test_report_command_is_registered():
+    r = _run("msm", "report", "--help")
+    assert r.returncode == 0, r.stderr
+    assert "report" in r.stdout.lower()
+
+    listing = _run("msm", "--help")
+    assert listing.returncode == 0, listing.stderr
+    assert "report" in listing.stdout
+
+
+def test_doctor_engine_table_uses_engine_python(tmp_path, monkeypatch):
+    config = _minimal_config(tmp_path)
+    config.write_text(
+        config.read_text().replace("python: null", 'python: "/opt/paper/python"')
+    )
+    calls = []
+
+    def fake_check_engine(name, python=None):
+        calls.append((name, python))
+        return EngineStatus(name, True, "test", "ok")
+
+    monkeypatch.setattr(msm_cli, "check_engine", fake_check_engine)
+    monkeypatch.setattr(msm_cli, "_doctor_config", lambda config: 0)
+
+    msm_cli.doctor_cmd(config)
+
+    assert [name for name, _python in calls] == list(ENGINES)
+    assert all(python == "/opt/paper/python" for _name, python in calls)
+
+
+def _run_without_optional_deps(*args):
+    """Run the CLI with the optional MSM/plot/YAML packages import-blocked."""
+
+    repo_root = str(__import__("pathlib").Path(__file__).resolve().parents[2])
+    script = (
+        "import sys\n"
+        "sys.path.insert(0, {root!r})\n"
+        "class _Blocker:\n"
+        "    blocked = {{'deeptime', 'mdtraj', 'matplotlib', 'yaml',"
+        " 'pandas'}}\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name.partition('.')[0] in self.blocked:\n"
+        "            raise ImportError('blocked optional dependency: ' + name)\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _Blocker())\n"
+        "sys.argv = ['pdb-md'] + sys.argv[1:]\n"
+        "import runpy\n"
+        "runpy.run_module('pdb_md.cli', run_name='__main__')\n"
+    ).format(root=repo_root)
+    return subprocess.run(
+        [sys.executable, "-c", script, *args],
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "args", [("--help",), ("msm", "--help"), ("fes", "--help")]
+)
+def test_help_works_without_optional_dependencies(args):
+    r = _run_without_optional_deps(*args)
+
+    assert r.returncode == 0, r.stderr
+    assert "Traceback" not in r.stderr

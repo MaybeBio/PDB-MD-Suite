@@ -25,6 +25,7 @@ Three pair modes are supported for distance/contact blocks:
 optional ``msm`` extra.
 """
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,6 +48,48 @@ _NM_TO_ANGSTROM = 10.0
 #: Rows of the frame-by-group-pair distance cube computed per chunk in ``min``
 #: mode, to bound peak memory for large atom groups.
 _MIN_MODE_FRAME_CHUNK = 256
+
+#: Upper bound on ``len(A) * len(B)`` for one ``mode: min`` selection pair.
+#: Larger groups would still materialize an (n_frames, |A|, |B|) cube per
+#: chunk, so reject them with a suggestion to shrink the selections/stride.
+_MIN_MODE_MAX_ATOM_PAIRS = 1_000_000
+
+#: Metadata keys copied into the serialized feature manifest.  Only plain,
+#: bounded/bounded-by-hash values live here, never the full atom-pair list of
+#: an ``all`` block (that can reach ``max_pairs`` entries).
+_MANIFEST_META_KEYS = (
+    "selections",
+    "selection",
+    "mode",
+    "pairs",
+    "pairs_hash",
+    "pairs_count",
+    "group_pairs",
+    "cutoff_nm",
+    "scheme",
+    "reference",
+    "residue_pairs",
+    "type",
+)
+
+
+def _selection_records(block_cfg: FeatureBlockConfig) -> List[Dict[str, str]]:
+    """Return ``[{name, selection}, ...]`` for the manifest (audit trail)."""
+
+    return [
+        {"name": spec.name, "selection": spec.selection}
+        for spec in block_cfg.selections
+    ]
+
+
+def _pairs_hash(pairs: Sequence[Any]) -> str:
+    """Stable sha256 of the sorted ``(i, j)`` atom-index list."""
+
+    payload = json.dumps(
+        sorted((int(pair.i), int(pair.j)) for pair in pairs),
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -241,7 +284,16 @@ def _build_distances(
         _guard_max_pairs(block_cfg.name, len(block_cfg.pairs), block_cfg.max_pairs)
         pairs = _build_explicit_pairs(block_cfg, topology, resolved)
         return FeatureBlock(
-            block_cfg.name, "distances", tuple(pairs), {"mode": "explicit"}
+            block_cfg.name,
+            "distances",
+            tuple(pairs),
+            {
+                "mode": "explicit",
+                "selections": _selection_records(block_cfg),
+                "pairs": [[int(pair.i), int(pair.j)] for pair in pairs],
+                "pairs_count": len(pairs),
+                "pairs_hash": _pairs_hash(pairs),
+            },
         )
 
     if mode not in ("all", "min"):
@@ -280,14 +332,42 @@ def _build_distances(
                         )
                     )
         else:  # min
+            # A ``min`` distance across overlapping groups is dominated by the
+            # i == j terms and collapses to a constant zero feature, so the two
+            # selections must be disjoint.
+            if np.intersect1d(atoms_a, atoms_b).size:
+                raise ConfigError(
+                    "feature block {!r}: mode: min requires disjoint selections "
+                    "for each pair, but {!r} and {!r} share atoms; use two "
+                    "non-overlapping selections (for example protein CA vs "
+                    "nucleic C1')".format(block_cfg.name, name_a, name_b)
+                )
+            if int(atoms_a.size) * int(atoms_b.size) > _MIN_MODE_MAX_ATOM_PAIRS:
+                raise ConfigError(
+                    "feature block {!r}: mode: min pair ({!r}, {!r}) expands to "
+                    "{} atom pairs, above {}; use smaller selections or a "
+                    "larger input.stride".format(
+                        block_cfg.name,
+                        name_a,
+                        name_b,
+                        int(atoms_a.size) * int(atoms_b.size),
+                        _MIN_MODE_MAX_ATOM_PAIRS,
+                    )
+                )
             tuple_a = tuple(int(x) for x in atoms_a)
             tuple_b = tuple(int(x) for x in atoms_b)
             group_pairs.append((tuple_a, tuple_b))
             pairs.append(AtomPair(-1, -1, "min({},{})".format(name_a, name_b)))
 
-    meta: Dict[str, Any] = {"mode": mode}
+    meta: Dict[str, Any] = {
+        "mode": mode,
+        "selections": _selection_records(block_cfg),
+        "pairs_count": len(pairs),
+    }
     if mode == "min":
         meta["group_pairs"] = tuple(group_pairs)
+    else:  # all: keep the manifest bounded with a hash + count only
+        meta["pairs_hash"] = _pairs_hash(pairs)
     return FeatureBlock(block_cfg.name, "distances", tuple(pairs), meta)
 
 
@@ -374,6 +454,7 @@ def _build_contacts(
     # it to ``[]`` would instead lock the block to zero columns.
     meta: Dict[str, Any] = {
         "mode": "contacts",
+        "selections": _selection_records(block_cfg),
         "group_pairs": tuple(group_pairs),
         "scheme": block_cfg.scheme,
         "cutoff_nm": float(block_cfg.cutoff_nm),
@@ -392,7 +473,10 @@ def _build_dihedrals(
             "(got {!r})".format(block_cfg.name, block_cfg.type)
         )
     return FeatureBlock(
-        block_cfg.name, "dihedrals", (), {"type": "phi_psi"}
+        block_cfg.name,
+        "dihedrals",
+        (),
+        {"type": "phi_psi", "mode": "phi_psi", "selections": []},
     )
 
 
@@ -430,6 +514,10 @@ def _build_rmsd(
         "atom_indices": tuple(int(index) for index in atom_indices),
         "reference_xyz": reference_xyz,
         "reference": block_cfg.reference,
+        "selection": block_cfg.selection,
+        "selections": [
+            {"name": "reference", "selection": block_cfg.selection}
+        ],
     }
     return FeatureBlock(block_cfg.name, "rmsd", (), meta)
 
@@ -628,31 +716,77 @@ def compute_block(block: FeatureBlock, traj: Any) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
+def _jsonable(value: Any) -> Any:
+    """Recursively convert numpy scalars/arrays and tuples to JSON values."""
+
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
+def manifest_entry(
+    block: FeatureBlock, *, start: int, stop: int, n_features: int
+) -> dict:
+    """Build one manifest block entry, including the bounded audit metadata.
+
+    ``all`` distance blocks record only ``pairs_hash`` + ``pairs_count`` so the
+    manifest cannot grow to ``max_pairs`` entries; ``explicit`` blocks record
+    their bounded pair list; ``min`` blocks record ``group_pairs``; contacts
+    record ``cutoff_nm``/``scheme`` and the residue pairs chosen on the first
+    compute; RMSD records its reference descriptor.
+    """
+
+    entry: Dict[str, Any] = {
+        "name": block.name,
+        "kind": block.kind,
+        "start": int(start),
+        "stop": int(stop),
+        "n_features": int(n_features),
+    }
+    for key in _MANIFEST_META_KEYS:
+        if key in block.meta:
+            entry[key] = _jsonable(block.meta[key])
+    entry.setdefault("mode", block.kind)
+    if block.kind == "contacts":
+        entry["pairs_count"] = len(block.meta.get("residue_pairs", []))
+    elif block.kind == "rmsd":
+        entry["pairs_count"] = 1
+    else:
+        entry.setdefault("pairs_count", int(n_features))
+    return entry
+
+
 @dataclass
 class FeatureManifest:
     """JSON manifest describing the concatenated feature matrix.
 
-    ``blocks`` holds one plain dict per block, each with the keys ``name``,
+    ``blocks`` holds one plain dict per block.  Every entry has ``name``,
     ``kind``, ``start``, ``stop`` and ``n_features`` (column offsets into the
-    concatenated matrix).  Nothing else -- in particular no numpy arrays from
-    :attr:`FeatureBlock.meta` -- is serialized.
+    concatenated matrix) plus the audit metadata built by
+    :func:`manifest_entry`: selection strings, ``mode``, ``pairs_count``, and
+    then the bounded mode-specific detail (``pairs_hash`` for ``all``,
+    concrete ``pairs`` for ``explicit``, ``group_pairs`` for ``min``,
+    ``cutoff_nm``/``scheme``/``residue_pairs`` for contacts, ``reference`` for
+    RMSD).  Numpy arrays from :attr:`FeatureBlock.meta` are never serialized.
     """
 
     blocks: List[dict]
     n_features: int
 
     def to_dict(self) -> dict:
+        # Entries are assembled as plain JSON values by ``manifest_entry`` (or
+        # supplied directly by tests), so pass them through unchanged instead
+        # of stripping the audit metadata.
         return {
-            "blocks": [
-                {
-                    "name": block["name"],
-                    "kind": block["kind"],
-                    "start": int(block["start"]),
-                    "stop": int(block["stop"]),
-                    "n_features": int(block["n_features"]),
-                }
-                for block in self.blocks
-            ],
+            "blocks": [dict(block) for block in self.blocks],
             "n_features": int(self.n_features),
         }
 

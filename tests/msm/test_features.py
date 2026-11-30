@@ -438,6 +438,53 @@ def test_manifest_does_not_require_numpy_arrays(tmp_path):
     assert "residue_pairs" not in path.read_text()
 
 
+def test_min_mode_rejects_overlapping_selections(top):
+    block_cfg = _dist_block(
+        mode="min",
+        selections=(
+            SelectionSpec("a", "name C1 C2"),
+            SelectionSpec("b", "name C2 C3"),
+        ),
+    )
+    with pytest.raises(ConfigError, match="disjoint"):
+        build_feature_blocks(_cfg(block_cfg), top)
+
+
+def test_min_mode_rejects_oversized_atom_groups(top, monkeypatch):
+    # 2 x 3 = 6 atom pairs would exceed a lowered bound, so the builder must
+    # reject it before materializing the per-chunk distance cube.
+    monkeypatch.setattr(features, "_MIN_MODE_MAX_ATOM_PAIRS", 4)
+    with pytest.raises(ConfigError, match="input.stride"):
+        build_feature_blocks(_cfg(_dist_block(mode="min")), top)
+
+
+def test_manifest_entry_records_bounded_distance_metadata(top):
+    block = build_feature_blocks(_cfg(_dist_block(mode="all")), top)[0]
+
+    entry = features.manifest_entry(block, start=0, stop=6, n_features=6)
+
+    assert entry["mode"] == "all"
+    assert entry["selections"] == [
+        {"name": "a", "selection": "name C1 C2"},
+        {"name": "b", "selection": "name C3 C4 C5"},
+    ]
+    assert entry["pairs_count"] == 6
+    assert len(entry["pairs_hash"]) == 64
+    assert "pairs" not in entry  # all-mode pair lists stay out of the manifest
+
+
+def test_manifest_entry_records_explicit_pairs(top):
+    block = build_feature_blocks(
+        _cfg(_dist_block(mode="explicit", pairs=((0, 2), (1, 4)))), top
+    )[0]
+
+    entry = features.manifest_entry(block, start=0, stop=2, n_features=2)
+
+    assert entry["pairs"] == [[0, 2], [1, 4]]
+    assert entry["pairs_count"] == 2
+    assert len(entry["pairs_hash"]) == 64
+
+
 # ---------------------------------------------------------------------------
 # Dataclass shape
 # ---------------------------------------------------------------------------

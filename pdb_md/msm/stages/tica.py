@@ -130,6 +130,8 @@ class TicaStage:
             "lag_ns": float(cfg.decomposition.lag_ns),
             "n_frames": int(matrix.shape[0]),
             "n_features": int(matrix.shape[1]),
+            "backend": getattr(ctx.backend, "name", None),
+            "backend_version": getattr(ctx.backend, "version", None),
         }
         (tica_root / "meta.json").write_text(
             json.dumps(meta, indent=2) + "\n"

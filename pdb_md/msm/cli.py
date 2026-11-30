@@ -1,7 +1,7 @@
 """Typer commands for the optional ``pdb-md msm`` command group.
 
-The command surface is ``init``, ``doctor``, ``run``, ``status`` and
-``stage``.  Stage implementations are registered incrementally through
+The command surface is ``init``, ``doctor``, ``run``, ``status``, ``stage``
+and ``report``.  Stage implementations are registered incrementally through
 :func:`stage_factories`; until a task registers one, ``run --dry-run`` still
 prints the full plan while a real run refuses to do nothing silently.
 
@@ -226,7 +226,17 @@ def doctor_cmd(
 ):
     """Report optional MSM engines and, given a config, run handoff checks."""
 
-    statuses = [check_engine(name) for name in _ENGINES]
+    # The config may select a different interpreter for the backend; probe the
+    # engines there when one is configured.
+    python = None
+    if config is not None:
+        try:
+            python = load_config(config).engine.python
+        except MsmError:
+            # ``_doctor_config`` below reports the config error itself.
+            python = None
+
+    statuses = [check_engine(name, python) for name in _ENGINES]
 
     for status in statuses:
         state = "ok" if status.available else "missing"
@@ -325,6 +335,9 @@ def _doctor_config(config: Path) -> int:
     try:
         paths = io.resolve_trajectories(cfg.input, cfg.root)
         top = io.load_topology(cfg.input.topology)
+        # A one-frame read catches a topology/trajectory atom mismatch before
+        # any expensive grid work; check_topology_matches raises PreflightError.
+        io.check_topology_matches(top, io.load_first_frame(paths, top))
         meta = io.build_time_meta(cfg.input, cfg.root, top)
     except MsmError as exc:
         typer.echo(exc.render(), err=True)
@@ -438,11 +451,19 @@ def _run_pipeline(
     selected = [by_key[key] for key in keys]
 
     # Only a real run constructs the backend; ``--dry-run`` returns above.
+    # Warn before any work (including ``--from``/``--only`` runs) so raw PBC
+    # trajectories are never silently featurized.
+    from . import io
+
+    for warning in io.pbc_warnings(cfg.input, cfg.root):
+        typer.echo("WARNING: " + warning)
+
     backend = _build_backend(cfg)
 
     with RunLock(cfg.root / ".lock"):
         state = MsmState.load(cfg.root / "state.json", cfg.run_name)
         state.set_config_hash(sha256_file(config))
+        state.seed = int(cfg.seed)
         actions: list = compute_actions(
             selected,
             state,
@@ -451,8 +472,11 @@ def _run_pipeline(
             force=force or only is not None,
         )
         _echo_actions(actions)
+        # Pass the whole built list so ``execute`` can preflight a selected
+        # stage's upstream artifacts; unselected stages have no action and are
+        # skipped by the executor.
         execute(
-            selected,
+            stages,
             actions,
             state,
             cfg,
@@ -552,12 +576,15 @@ def stage_cmd(
         with RunLock(cfg.root / ".lock"):
             state = MsmState.load(cfg.root / "state.json", cfg.run_name)
             state.set_config_hash(sha256_file(config))
+            state.seed = int(cfg.seed)
             actions = compute_actions(
                 selected, state, cfg, cfg.root, force=True
             )
             _echo_actions(actions)
+            # Full list so the executor can check this stage's upstream
+            # artifacts; only ``selected`` has an action.
             execute(
-                selected,
+                stages,
                 actions,
                 state,
                 cfg,
@@ -568,3 +595,14 @@ def stage_cmd(
     except MsmError as exc:
         typer.echo(exc.render(), err=True)
         raise typer.Exit(exc.exit_code)
+
+
+@msm_app.command("report")
+def report_cmd(
+    config: Path = typer.Argument(..., help="Path to msm.yaml."),
+):
+    """Render ``report`` for a run that already has its upstream artifacts."""
+
+    # A thin alias for ``pdb-md msm stage report``; the report stage performs
+    # the same preflight and execution path.
+    stage_cmd("report", config)

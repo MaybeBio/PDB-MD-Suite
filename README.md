@@ -24,7 +24,7 @@ Alongside it, <code>select</code>, <code>res-rename</code>, <code>termini-rm5p</
 [![PyPI version](https://img.shields.io/pypi/v/pdb-md.svg)](https://pypi.org/project/pdb-md/)
 [![PyPI downloads](https://img.shields.io/pypi/dm/pdb-md.svg)](https://pypi.org/project/pdb-md/)
 [![GitHub stars](https://img.shields.io/github/stars/MaybeBio/PDB-MD-Suite.svg?style=social)](https://github.com/MaybeBio/PDB-MD-Suite)
-[![Commands](https://img.shields.io/badge/Commands-6-0366d6.svg)](#-features)
+[![Commands](https://img.shields.io/badge/Commands-8-0366d6.svg)](#-features)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](http://makeapullrequest.com)
 
 <p>
@@ -1342,7 +1342,7 @@ pdb-md msm run msm.yaml --from cluster --to macro
 requiring the MSM extra:
 
 ```bash
-# Plain metadynamics: sum PLUMED HILLS into a bias surface.
+# Plain metadynamics: sum PLUMED HILLS into a bias surface (v1: HILLS only, no COLVAR).
 pdb-md fes metad --hills HILLS --out fes/ --temp 310
 
 # Well-tempered metadynamics: also write F = -V·γ/(γ-1).

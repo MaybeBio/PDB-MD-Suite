@@ -1,16 +1,19 @@
 """Tests for the MSM run-state ledger and stage planner."""
 
+import dataclasses
 import json
 
+import numpy as np
 import pytest
 
-from pdb_md.msm.config import load_config, write_template
+from pdb_md.msm.config import EngineConfig, load_config, write_template
 from pdb_md.msm.errors import ConfigError, PreflightError
 from pdb_md.msm.plan import (
     Action,
     StageContext,
     build_stages,
     compute_actions,
+    engine_digest,
     execute,
     stage_plan,
 )
@@ -205,6 +208,21 @@ def test_state_file_is_valid_json_after_failure(tmp_path):
     assert json.loads((tmp_path / "state.json").read_text())["stages"]
 
 
+def test_corrupt_state_json_raises_config_error(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text("{ this is not json")
+    with pytest.raises(ConfigError, match="corrupt"):
+        MsmState.load(path, "t")
+
+
+def test_state_round_trips_seed(tmp_path):
+    state = MsmState.load(tmp_path / "state.json", "t")
+    state.seed = 42
+    state.save()
+    assert json.loads((tmp_path / "state.json").read_text())["seed"] == 42
+    assert MsmState.load(tmp_path / "state.json", "t").seed == 42
+
+
 # ---------------------------------------------------------------------------
 # RunLock
 # ---------------------------------------------------------------------------
@@ -225,10 +243,16 @@ def test_run_lock_is_exclusive(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def _combined(stage, cfg, root):
+    """Mirror the planner's stage-hash + engine-digest combination."""
+
+    return sha256_text(stage.input_hash(cfg, root) + engine_digest(cfg))
+
+
 def test_skip_requires_hash_and_existing_artifacts(tmp_path, dummy_stage, cfg, root):
     state = MsmState.load(tmp_path / "state.json", "t")
     state.mark_done(
-        "featurize", dummy_stage.input_hash(cfg, root), [str(root / "x.npy")]
+        "featurize", _combined(dummy_stage, cfg, root), [str(root / "x.npy")]
     )
     (root / "x.npy").write_bytes(b"x")
     action = compute_actions([dummy_stage], state, cfg, root)[0]
@@ -281,7 +305,7 @@ def test_execute_runs_stage_records_state_and_skips_next_time(cfg, root, dummy_s
     record = reloaded.stage("featurize")
     assert record.status == "done"
     assert record.artifacts == ["x.npy"]
-    assert record.input_hash == dummy_stage.input_hash(cfg, root)
+    assert record.input_hash == _combined(dummy_stage, cfg, root)
     assert "deeptime" in reloaded.tools
     assert set(reloaded.tools["deeptime"]) == {"available", "version"}
 
@@ -361,7 +385,7 @@ def _done_chain(cfg, root, stages):
     for stage in stages:
         (root / stage.artifact).write_bytes(b"old")
         state.mark_done(
-            stage.key, stage.input_hash(cfg, root), [root / stage.artifact]
+            stage.key, _combined(stage, cfg, root), [root / stage.artifact]
         )
     return state
 
@@ -393,3 +417,27 @@ def test_upstream_rerun_propagates_transitively(cfg, root):
 
     execute([a, b, c], actions, state, cfg, root, root / "logs")
     assert a.ran and b.ran and c.ran
+
+
+def test_changed_engine_identity_forces_a_run(cfg, root, dummy_stage):
+    state = MsmState.load(root / "state.json", cfg.run_name)
+    (root / "x.npy").write_bytes(b"x")
+    state.mark_done(
+        "featurize", _combined(dummy_stage, cfg, root), [root / "x.npy"]
+    )
+    assert compute_actions([dummy_stage], state, cfg, root)[0].decision == "skip"
+
+    changed = dataclasses.replace(
+        cfg, engine=EngineConfig(name="pyemma", python=cfg.engine.python)
+    )
+    action = compute_actions([dummy_stage], state, changed, root)[0]
+    assert action.decision == "run"
+    assert "input" in action.reason
+
+
+def test_remap_dtrajs_keeps_negative_frames_unassigned():
+    from pdb_md.msm.msmcore import remap_dtrajs
+
+    pieces = remap_dtrajs([np.array([0, -1, 1])], np.array([0, 1]), 2)
+
+    assert [piece.tolist() for piece in pieces] == [[0], [1]]

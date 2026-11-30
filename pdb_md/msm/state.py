@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
-from .errors import PreflightError
+from .errors import ConfigError, PreflightError
 
 #: Chunk size used by ``file_fingerprint`` for the head/tail samples.
 _FINGERPRINT_CHUNK = 64 * 1024
@@ -146,6 +146,7 @@ class MsmState:
         run_name: str,
         config_hash: str = "",
         tools: Optional[dict] = None,
+        seed: Optional[int] = None,
     ):
         self.path = Path(path)
         # The run root is invariant: state.json lives in it.  Deriving it once
@@ -155,6 +156,7 @@ class MsmState:
         self.run_name = run_name
         self.config_hash = config_hash
         self.tools: Dict[str, dict] = dict(tools or {})
+        self.seed: Optional[int] = seed
         self.stages: "Dict[str, StageRecord]" = {}
 
     @classmethod
@@ -166,10 +168,17 @@ class MsmState:
         if not path.exists():
             return state
 
-        data = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ConfigError(
+                "state.json is corrupt; remove or restore it"
+            ) from exc
         state.run_name = data.get("run_name") or run_name
         state.config_hash = data.get("config_hash") or ""
         state.tools = dict(data.get("tools") or {})
+        seed = data.get("seed")
+        state.seed = None if seed is None else int(seed)
 
         for key, raw in (data.get("stages") or {}).items():
             state.stages[key] = StageRecord(
@@ -248,6 +257,7 @@ class MsmState:
         payload = {
             "run_name": self.run_name,
             "config_hash": self.config_hash,
+            "seed": self.seed,
             "tools": self.tools,
             "stages": {
                 key: {

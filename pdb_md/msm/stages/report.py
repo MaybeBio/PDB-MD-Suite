@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 
 from ..config import MsmRunConfig
-from ..errors import PreflightError
+from ..errors import BackendError, PreflightError
 from ..state import file_fingerprint, hash_or_missing, sha256_parts
 from .. import report as figures
 
@@ -63,6 +63,9 @@ _TWO_COMPONENT_FIGURES = frozenset({"tica_projection", "fes"})
 
 #: A PNG smaller than this is treated as a failed render.
 _MIN_FIGURE_BYTES = 1024
+
+#: Marker written into ``report.md`` when matplotlib is unavailable.
+_FIGURES_SKIPPED_NOTE = "figures skipped: matplotlib not installed"
 
 
 def selected_figures(cfg: MsmRunConfig) -> List[str]:
@@ -139,10 +142,13 @@ class ReportStage:
 
     def artifacts(self, cfg: MsmRunConfig, root: Path) -> List[Path]:
         report_root = Path(root) / "report"
-        return [report_root / "report.md"] + [
-            report_root / "{}.png".format(name)
-            for name in selected_figures(cfg)
-        ]
+        paths = [report_root / "report.md"]
+        if figures.matplotlib_available():
+            paths.extend(
+                report_root / "{}.png".format(name)
+                for name in selected_figures(cfg)
+            )
+        return paths
 
     def input_hash(self, cfg: MsmRunConfig, root: Path) -> str:
         root = Path(root)
@@ -163,8 +169,13 @@ class ReportStage:
             "features/time_meta.json",
             "tica/projection.npy",
             "cluster/dtrajs.npy",
+            "msm/counts.npy",
+            "msm/tpm.npy",
+            "msm/eigenvalues.npy",
             "msm/its.csv",
             "msm/state_map.npy",
+            "msm/centers.npy",
+            "msm/meta.json",
             "validate/gmrq.csv",
             "validate/ck.csv",
             "validate/selection.json",
@@ -191,18 +202,29 @@ class ReportStage:
         report_root.mkdir(parents=True, exist_ok=True)
 
         generated = selected_figures(cfg)
-        for name in generated:
-            figure = self._build_figure(name, cfg, root)
-            try:
-                figure.savefig(
-                    report_root / "{}.png".format(name),
-                    dpi=150,
-                    bbox_inches="tight",
-                )
-            finally:
-                figures.close_figure(figure)
+        figures_skipped = False
+        try:
+            # Fail early and cleanly when the plotting dependency is absent:
+            # the Markdown summary is still mandatory and must be written.
+            figures._require_matplotlib()
+        except BackendError:
+            figures_skipped = True
+            generated = []
+        else:
+            for name in generated:
+                figure = self._build_figure(name, cfg, root)
+                try:
+                    figure.savefig(
+                        report_root / "{}.png".format(name),
+                        dpi=150,
+                        bbox_inches="tight",
+                    )
+                finally:
+                    figures.close_figure(figure)
 
-        text = self._render_markdown(cfg, root, generated, ctx.state)
+        text = self._render_markdown(
+            cfg, root, generated, ctx.state, figures_skipped=figures_skipped
+        )
         (report_root / "report.md").write_text(text + "\n")
 
     def _build_figure(self, name: str, cfg: MsmRunConfig, root: Path) -> Any:
@@ -274,6 +296,7 @@ class ReportStage:
         root: Path,
         generated: Sequence[str],
         state: Any,
+        figures_skipped: bool = False,
     ) -> str:
         root = Path(root)
         time_meta = _load_json(root / "features" / "time_meta.json")
@@ -490,7 +513,10 @@ class ReportStage:
         # -- Figures ------------------------------------------------------
         lines.append("## Figures")
         lines.append("")
-        if generated:
+        if figures_skipped:
+            lines.append("- " + _FIGURES_SKIPPED_NOTE)
+            lines.append("")
+        elif generated:
             for name in generated:
                 lines.append("![{}]({}.png)".format(name, name))
                 lines.append("")
@@ -540,6 +566,11 @@ class ReportStage:
                         heading
                     )
                 )
+
+        if _FIGURES_SKIPPED_NOTE in text:
+            # matplotlib was unavailable: the Markdown summary is complete and
+            # no PNGs are expected.
+            return
 
         for name in selected_figures(cfg):
             path = report_root / "{}.png".format(name)

@@ -791,3 +791,110 @@ def test_report_fes_figure_is_written(toy_run, msm_runner):
     path = root / "report/fes.png"
     assert path.is_file()
     assert path.stat().st_size > 1024
+
+
+def test_report_degrades_to_markdown_without_matplotlib(
+    toy_run, msm_runner, monkeypatch
+):
+    pytest.importorskip("mdtraj")
+    pytest.importorskip("yaml")
+    pytest.importorskip("deeptime")
+    from pdb_md.msm import report as figures
+    from pdb_md.msm.errors import BackendError
+
+    def _missing_matplotlib():
+        raise BackendError(
+            "matplotlib is required to render MSM report figures"
+        )
+
+    monkeypatch.setattr(figures, "_require_matplotlib", _missing_matplotlib)
+
+    cfg = load_config(
+        _write_complete_config(toy_run, tpt=False, name="no_mpl.yaml")
+    )
+    root = msm_runner(cfg, keys=("build", "validate", "macro", "report"))
+
+    text = (root / "report/report.md").read_text()
+    assert "figures skipped: matplotlib not installed" in text
+    assert "## Figures" in text
+    assert not (root / "report/its.png").exists()
+    assert not (root / "report/network.png").exists()
+
+
+# ---------------------------------------------------------------------------
+# feature manifest audit metadata
+# ---------------------------------------------------------------------------
+
+
+def test_manifest_records_contacts_residue_pairs(tmp_path, msm_runner):
+    mdtraj = pytest.importorskip("mdtraj")
+    pytest.importorskip("yaml")
+    topology = _two_residue_topology(mdtraj)
+    mdtraj.Trajectory(
+        xyz=np.zeros((1, topology.n_atoms, 3), dtype=np.float32),
+        topology=topology,
+    ).save_pdb(str(tmp_path / "top.pdb"))
+    _write_pair_xtc(mdtraj, tmp_path / "traj_a.xtc", topology, 0.15)
+
+    run = msm_runner(_contacts_config(tmp_path), keys=("featurize",))
+
+    manifest = json.loads((run / "features/manifest.json").read_text())
+    entry = manifest["blocks"][0]
+    assert entry["residue_pairs"] == [[0, 1]]
+    assert entry["cutoff_nm"] == 0.5
+    assert entry["scheme"] == "closest-heavy"
+    assert entry["selections"][0] == {"name": "a", "selection": "resname ALA"}
+
+
+def test_manifest_records_distance_selections_and_pairs_hash(
+    toy_traj, msm_runner
+):
+    pytest.importorskip("mdtraj")
+    pytest.importorskip("yaml")
+    path = toy_traj.root / "all_distances.yaml"
+    path.write_text(
+        "schema_version: 1\n"
+        "run_name: all_distances\n"
+        "workdir: .\n"
+        "input:\n"
+        "  topology: top.pdb\n"
+        '  trajectories: ["traj_*.xtc"]\n'
+        "features:\n"
+        "  - name: dna_protein\n"
+        "    kind: distances\n"
+        "    mode: all\n"
+        "    selections:\n"
+        '      - {name: a, selection: "name C1 C2"}\n'
+        '      - {name: b, selection: "name C3 C4 C5"}\n'
+        "    pairs: [[a, b]]\n"
+    )
+    cfg = load_config(path)
+
+    run = msm_runner(cfg, keys=("featurize",))
+
+    manifest = json.loads((run / "features/manifest.json").read_text())
+    entry = manifest["blocks"][0]
+    assert entry["selections"] == [
+        {"name": "a", "selection": "name C1 C2"},
+        {"name": "b", "selection": "name C3 C4 C5"},
+    ]
+    assert entry["mode"] == "all"
+    assert entry["pairs_count"] == 6
+    assert len(entry["pairs_hash"]) == 64
+    assert "pairs" not in entry
+
+
+def test_report_input_hash_covers_msm_artifacts(toy_run):
+    from pdb_md.msm.stages.report import ReportStage
+
+    cfg = load_config(toy_run / "msm.yaml")
+    stage = ReportStage(cfg)
+    msm_root = toy_run / "msm"
+    msm_root.mkdir(exist_ok=True)
+    meta = msm_root / "meta.json"
+    meta.write_text("{}\n")
+
+    before = stage.input_hash(cfg, toy_run)
+    meta.write_text('{"backend": "deeptime"}\n')
+
+    assert stage.input_hash(cfg, toy_run) != before

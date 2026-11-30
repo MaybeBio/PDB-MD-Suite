@@ -52,6 +52,22 @@ def _require_matplotlib() -> Any:
     return plt
 
 
+def matplotlib_available() -> bool:
+    """Return whether matplotlib can be found without importing it.
+
+    The report stage uses this to avoid recording PNG artifacts that a
+    matplotlib-free run will never produce (which would force a needless rerun
+    every invocation).
+    """
+
+    try:
+        import importlib.util
+
+        return importlib.util.find_spec("matplotlib") is not None
+    except (ImportError, AttributeError, ValueError):  # pragma: no cover
+        return False
+
+
 def close_figure(figure: Any) -> None:
     """Close a figure returned by a builder (releases matplotlib state)."""
 

@@ -68,24 +68,27 @@ def greedy_kcenters(
     # lowest index.
     mean = points.mean(axis=0)
     first = int(np.argmin(np.linalg.norm(points - mean, axis=1)))
+
+    # Running state, both O(N): squared distance to the nearest center chosen
+    # so far, and that center's position in the selection order.  Only each
+    # newly selected center's distances are computed, so no (N, k, dim) cube is
+    # ever allocated.
+    min_sq_distance = np.sum((points - points[first]) ** 2, axis=1)
+    nearest = np.zeros(n_samples, dtype=np.intp)
     chosen = [first]
 
-    # Distance of every point to the closest center chosen so far.
-    min_distance = np.linalg.norm(points - points[first], axis=1)
-
     while len(chosen) < k:
-        candidates = min_distance.copy()
+        candidates = min_sq_distance.copy()
         # Never select an already-chosen point; among the rest, the largest
         # distance wins and np.argmax resolves ties to the lowest index.
         candidates[chosen] = -np.inf
         next_center = int(np.argmax(candidates))
+        center_index = len(chosen)
         chosen.append(next_center)
-        distance = np.linalg.norm(points - points[next_center], axis=1)
-        min_distance = np.minimum(min_distance, distance)
+        sq_distance = np.sum((points - points[next_center]) ** 2, axis=1)
+        closer = sq_distance < min_sq_distance
+        min_sq_distance[closer] = sq_distance[closer]
+        nearest[closer] = center_index
 
     centers = points[chosen].astype(float, copy=True)
-    distances = np.linalg.norm(
-        points[:, None, :] - centers[None, :, :], axis=2
-    )
-    labels = np.argmin(distances, axis=1).astype(np.intp)
-    return labels, centers
+    return nearest, centers

@@ -196,7 +196,7 @@
 ### 【本模块】
 
 - `macro.n_macrostates` 为整数时直接使用；为 `null` 时（仅未启用 `tpt` 时）按特征值谱最大间隙估计，并夹在 `[2, min(10, n_states)]`。
-- `tpt` 启用时**必须**显式给 `n_macrostates`，模块不会自动猜。
+- `tpt` 启用时 `n_macrostates` **必须有值**；省略整个 `macro:` 段会采用默认值 7（这是合法配置），只有显式写 `n_macrostates: null` 才会被拒绝。模块不会自动猜。
 - 模块不会判断宏观态是否具有生物学意义，也不会自动比较多个宏观态数。
 
 ### 检查 / 处理
@@ -232,7 +232,7 @@
 - 普通 MetaD：`F=-V`。
 - WT-MetaD（γ > 1）：`F = -V·γ/(γ-1)`。该关系来自 `V(s) = -((γ-1)/γ) F(s)`，**取代旧版文档中把 WT-MetaD 写成 `-V` 除以 `(1+γ)` 的错误关系**。
 - `bias_factor <= 1` 会被拒绝；γ=1 无定义，普通 MetaD 请用 `bias_factor=None`。
-- `fes metad` 默认只写 `bias_surface.csv`；只有给 `--bias-factor` 才写 `fes.csv`。
+- `fes metad` 默认只写 `bias_surface.csv`；只有给 `--bias-factor` 才写 `fes.csv`。`fes metad` 在 v1 **只接受 PLUMED HILLS，不接受 COLVAR**；带偏置列的 COLVAR 请用 `fes reweight`。
 - `fes reweight` 用 `exp(bias/kBT)` 重要性重加权，并写 `effective_sample_size.json`；ESS 低时结果不可信。
 - `fes wham` 是外部 `gmx wham` 的薄封装，需要 GROMACS。
 
@@ -299,7 +299,15 @@
 - `features[].mode: all | min | explicit`，默认 `all`。
 - `max_pairs` 默认 50000；`all` 展开超过上限时报错，建议 `mode: min`（每个选择对一个最小距离）或缩小选择集。
 - `mode: explicit` 逐对读取 `pairs`；端点可以是原子索引或**单原子** selection 名；两端各解析为多个原子会报错。
-- `mode: min` 的原子组信息写在 `features/manifest.json` 的 `group_pairs` 中。
+- `mode: min` 的原子组信息写入 `features/manifest.json` 的 `group_pairs`（`featurize` 完成后生成）；`mode: all` 只写 `pairs_hash` 与 `pairs_count`，避免 manifest 随原子对数量无限膨胀。
+- `mode: min` 的两个 selection 必须**不相交**：若共享原子，`i == j` 项会让最小距离恒为 0；构建时会直接报 `ConfigError`。单个选择对的 `|A| × |B|` 也设有 1,000,000 的上限，超过时缩小选择集或增大 `input.stride`。
+- `kcenters` 用 O(N) 内存的贪心最远点实现（只维护 `min_sq_dist`/`nearest`），不会分配 `(N, k, dim)` 立方体。
+
+### 内存与规模（24 µs 级数据）
+
+- `featurize` 会把每个块在所有轨迹上的结果先累积在内存里再落盘（分块计算只限制单块大小），所以内存随「总帧数 × 特征数」增长。
+- 后端可能把特征矩阵复制/转换为 `float64`（例如 tICA/聚类），峰值内存约为磁盘上 `float32` 特征的 2 倍。
+- 对几十 µs 级数据：优先缩小 selection、增大 `input.stride`、使用 `mode: min`，并在有足够 RAM 的机器上运行；必要时先用截短数据集做验证。
 
 ### 检查 / 处理
 
