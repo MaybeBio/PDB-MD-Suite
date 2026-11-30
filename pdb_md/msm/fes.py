@@ -157,15 +157,30 @@ def fes_from_bias(
     ``bias_factor is None`` is plain metadynamics: at convergence the bias
     approximately cancels the underlying free energy, so ``F = -V``.
 
-    ``bias_factor = gamma`` applies the well-tempered scaling
-    ``F = -V / (1 + gamma)``.  This is an *estimate* that assumes the bias has
-    converged; it is not a substitute for proper reweighting.
+    ``bias_factor = gamma > 1`` is well-tempered metadynamics.  At convergence
+    the deposited bias is ``V(s) = -((gamma - 1) / gamma) F(s)``, so the
+    unbiased estimate is ``F = -V * gamma / (gamma - 1)``.  This is an
+    *estimate* that assumes the bias has converged; it is not a substitute for
+    proper reweighting.
+
+    ``bias_factor <= 1`` is rejected: ``gamma = 1`` means no bias temperature
+    (``Delta T = 0``), for which the transform is undefined.  Use
+    ``bias_factor=None`` for plain metadynamics.
     """
 
     V = np.asarray(V, dtype=float)
     if bias_factor is None:
         return -V
-    return -V / (1.0 + float(bias_factor))
+
+    gamma = float(bias_factor)
+    if gamma <= 1.0:
+        raise MsmError(
+            "bias_factor must be > 1 for well-tempered metadynamics "
+            "(got {})".format(gamma),
+            hint="gamma = 1 means no bias temperature; use bias_factor=None "
+            "for plain metadynamics.",
+        )
+    return -V * gamma / (gamma - 1.0)
 
 
 def _resolve_column(spec, names: Optional[Sequence[str]], ncols: int) -> int:
@@ -187,15 +202,25 @@ def _resolve_column(spec, names: Optional[Sequence[str]], ncols: int) -> int:
     )
 
 
-def _default_cv_columns(names, ncols: int) -> list:
-    """First two non-time columns (or one when only one is available)."""
+def _default_cv_columns(names, ncols: int, bias_index: int) -> list:
+    """First two non-time, non-bias columns (or one when only one remains).
+
+    The bias column is always excluded: a minimal ``time, cv1, bias`` COLVAR
+    must yield a 1D free-energy surface over ``cv1`` rather than a 2D surface
+    over ``(cv1, bias)``.
+    """
 
     if names is not None:
         candidates = [i for i, name in enumerate(names) if name != "time"]
     else:
         candidates = list(range(1, ncols))
+    candidates = [index for index in candidates if index != bias_index]
     if not candidates:
-        raise ValueError("COLVAR has no non-time columns")
+        raise MsmError(
+            "no collective-variable column remains after excluding the bias "
+            "column",
+            hint="Pass cv_cols/cv_col explicitly to choose the CV column(s).",
+        )
     return candidates[:2]
 
 
@@ -247,7 +272,7 @@ def reweight_fes(
 
     bias_index = _resolve_column(bias_col, names, ncols)
     if cv_cols is None:
-        cv_indices = _default_cv_columns(names, ncols)
+        cv_indices = _default_cv_columns(names, ncols, bias_index)
     elif isinstance(cv_cols, (int, np.integer, str)):
         cv_indices = [_resolve_column(cv_cols, names, ncols)]
     else:
@@ -345,7 +370,10 @@ def run_wham(windows: Path, gmx: str = "gmx", out: Optional[Path] = None) -> Non
         str(out / "histo.xvg"),
     ]
 
-    completed = subprocess.run(command, capture_output=True, text=True)
+    # Run inside ``windows`` so relative paths inside the .dat lists resolve.
+    completed = subprocess.run(
+        command, capture_output=True, text=True, cwd=str(windows)
+    )
     if completed.returncode != 0:
         tail = (completed.stderr or completed.stdout or "").strip().splitlines()[-20:]
         raise MsmError(

@@ -47,7 +47,7 @@ def metad_cmd(
     bias_factor: Optional[float] = typer.Option(
         None,
         "--bias-factor",
-        help="Well-tempered bias factor gamma; enables fes.csv with F = -V/(1+gamma).",
+        help="Well-tempered bias factor gamma (> 1); enables fes.csv with F = -V*gamma/(gamma-1).",
     ),
     bins: int = typer.Option(
         200,
@@ -79,6 +79,28 @@ def metad_cmd(
         raise typer.Exit(code=2)
 
 
+def _parse_column(value: str):
+    """Interpret a CLI column token as an integer index when possible."""
+
+    try:
+        return int(value)
+    except ValueError:
+        return value
+
+
+def _parse_ranges(values):
+    """Parse repeatable ``lo:hi`` / ``lo,hi`` bound tokens into tuples."""
+
+    if not values:
+        return None
+    parsed = []
+    for value in values:
+        separator = ":" if ":" in value else ","
+        low, high = value.split(separator, 1)
+        parsed.append((float(low), float(high)))
+    return parsed
+
+
 @fes_app.command("reweight")
 def reweight_cmd(
     colvar: Path = typer.Option(..., "--colvar", help="PLUMED COLVAR file."),
@@ -88,12 +110,31 @@ def reweight_cmd(
     out: Path = typer.Option(..., "--out", help="Output directory."),
     temp: float = typer.Option(..., "--temp", help="Temperature in K."),
     bins: int = typer.Option(100, "--bins", help="Number of histogram bins per axis."),
+    cv_col: Optional[list[str]] = typer.Option(
+        None,
+        "--cv-col",
+        help="CV column name or integer index. Repeatable; overrides the default CV columns.",
+    ),
+    ranges: Optional[list[str]] = typer.Option(
+        None,
+        "--ranges",
+        help="Per-CV histogram bounds as 'lo:hi'. Repeat once per CV axis.",
+    ),
 ):
     """Reweight a biased COLVAR trajectory into a free-energy surface."""
 
+    cv_cols = [_parse_column(value) for value in cv_col] if cv_col else None
+
     try:
         out.mkdir(parents=True, exist_ok=True)
-        result = fesmod.reweight_fes(colvar, bias_col, temp, bins=bins)
+        result = fesmod.reweight_fes(
+            colvar,
+            bias_col,
+            temp,
+            bins=bins,
+            ranges=_parse_ranges(ranges),
+            cv_cols=cv_cols,
+        )
 
         _write_grid_csv(
             out / "fes.csv", result["x"], result["y"], result["fes"], "fes"
@@ -140,3 +181,6 @@ def wham_cmd(
     except MsmError as exc:
         typer.echo(exc.render(), err=True)
         raise typer.Exit(exc.exit_code)
+    except OSError as exc:
+        typer.echo("ERROR: {}".format(exc), err=True)
+        raise typer.Exit(code=2)
