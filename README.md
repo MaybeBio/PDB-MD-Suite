@@ -47,12 +47,25 @@ Alongside it, <code>select</code>, <code>res-rename</code>, <code>termini-rm5p</
 ## 🚀 Features
 
 - **End-to-end MD pipeline** (`pdb-md md`) — `init` → `doctor` → `run --yes` turns a prepared structure into a PBC-corrected trajectory: ZAFF (four-coordinate bonded zinc) → LEaP topology → ParmEd conversion to GROMACS → EM → NVT/NPT equilibration → production → PBC correction. Every stage is resumable and hashed against its inputs, so re-runs skip unchanged work.
+- **Markov State Model pipeline** (`pdb-md msm`) — `featurize` → `tica` → `cluster` → `build` → `validate` → `macro` → `tpt` → `report`, with ITS, GMRQ, C-K, PCCA+ and TPT/MFPT. Enhanced-sampling post-analysis (`pdb-md fes`) covers metadynamics, reweighting and WHAM. See [`docs/msm/`](docs/msm/).
 - **Zinc-site validation** — each `zinc_sites` entry is checked against the structure (four-coordinate ZAFF requirement, Zn–ligand distance window) before `tleap`, then re-mapped through LEaP residue positions so the topology reports the correct atom indices.
 - **Structure selection** (`select`) — extract chains, residue ranges, and HETATM/heterogens from PDB or MMCIF.
 - **Termini cleanup** (`termini-rm5p`) — remove 5'-terminal phosphate groups from nucleic acids.
 - **Residue renaming** (`res-rename`) — rename residues (e.g. `HIS` → `HIE`/`HID`/`HIP`, `CYS` → `CYM`) to a force field's protonation-state naming.
 - **Neighbor search** (`neighbor`) — find every atom within a distance of a given atom.
 - **Position restraints** (`restrain`) — generate heavy-atom position-restraint `.itp` files and a patched topology.
+
+### Layout
+
+| Path | Contents |
+|---|---|
+| `pdb_md/` | Core PDB/MMCIF processing CLI (`select`, `termini-rm5p`, `res-rename`, `neighbor`, `restrain`). |
+| `pdb_md/md/` | End-to-end MD pipeline: ZAFF, topology, EM/equilibration/production, PBC. |
+| `pdb_md/msm/` | MSM stages, feature blocks, backends, validation, PCCA+/TPT, FES helpers, and the `msm.yaml` template. |
+| `tests/md/` | Tests for the MD pipeline. |
+| `tests/msm/` | Tests for the MSM module and its documentation contract. |
+| `docs/msm/` | Chinese methodology, thesis evidence, reproduction configs, and pitfalls. |
+| `figs/`, `refers/` | Figures and reference material. |
 
 ---
 
@@ -1262,7 +1275,118 @@ gmx trjconv -s $RUN.tpr -f ${RUN}_4nojump.xtc -n $NDX -center -o ${RUN}_5center.
 
 pdb from Homology modeling/ Alphafold prediction ->  pdbfixer(fix missing atoms, remove heterogens and hydrogens) -> pdb-md select (select chains and residues) -> pdb-md termini-rm5p (remove 5' terminal phosphate group for nucleic acids) -> pdb4amber renum(`optional`, but 1recommended) -> protonation (add hydrogens) status determined, followed by pdb-md res-rename (rename residues to the force field's protonation-state names) -> pdb4amber renum(`optional`, only if needed)  -> pdb2gmx/pdb4amber (generate topology and coordinates for MD simulation)
 
-## 🔟 End-to-end MD pipeline (`pdb-md md`)
+## 🔟 Markov State Model (`pdb-md msm`)
+
+The `msm` subcommand turns a set of short trajectories into a Markov State
+Model: features → tICA → microstate clustering → transition counts/TPM →
+ITS/GMRQ/C-K validation → PCCA+ macrostates → TPT/MFPT → a Markdown report.
+It is the analysis half of the workflow: `pdb-md md` produces
+`07_pbc/repN/*_5center.xtc`, and `pdb-md msm` consumes it. Trajectories must be
+PBC-corrected before featurization.
+
+### Installation
+
+```bash
+pip install "pdb-md[msm]"
+```
+
+The `msm` extra adds `deeptime`, `mdtraj`, `matplotlib` and `PyYAML`.
+`deeptime` and `mdtraj` are required; `matplotlib` is only needed for figures.
+PyEMMA and MSMBuilder are optional: set `engine.name: pyemma|msmbuilder` and
+point `engine.python` at an interpreter that has them.
+
+### Stages
+
+| Stage | Purpose |
+|---|---|
+| `featurize` | Trajectories → distance/contact/dihedral/RMSD feature matrices. |
+| `tica` | Project features onto slow tICA components. |
+| `cluster` | Discretize the projection into microstates (K-centers or k-means). |
+| `build` | Count transitions, estimate the reversible TPM, write the ITS curve. |
+| `validate` | ITS/GMRQ/C-K grid over feature dimension, microstate count and lag. |
+| `macro` | PCCA+ coarse-graining into macrostates. |
+| `tpt` | Transition-path theory fluxes, pathways and MFPT between source/sink. |
+| `report` | `report/report.md` plus ITS/GMRQ/C-K/FES/network/flux figures. |
+
+Each stage is hashed against its inputs and skipped when nothing upstream
+changed. Stage order is fixed; `tpt` is enabled by adding `tpt.source`/`tpt.sink`,
+and `macro.n_macrostates` is required when `tpt` is enabled.
+
+### Typical workflow
+
+```bash
+# 1. Write a documented msm.yaml template.
+pdb-md msm init --template -o msm.yaml
+
+# 2. Edit input.topology, input.trajectories, features, tICA/clustering/MSM
+#    parameters. Relative paths resolve against the file's directory.
+
+# 3. Check deeptime / mdtraj / matplotlib / optional engines.
+pdb-md msm doctor
+
+# 4. Print the RUN/SKIP plan without executing anything.
+pdb-md msm run msm.yaml --dry-run
+
+# 5. Execute (resumable).
+pdb-md msm run msm.yaml --yes
+
+# Resume or inspect at any time.
+pdb-md msm status .
+pdb-md msm stage build msm.yaml
+pdb-md msm run msm.yaml --from cluster --to macro
+```
+
+### Enhanced-sampling analysis (`pdb-md fes`)
+
+`pdb-md fes` handles the post-analysis side of enhanced sampling without
+requiring the MSM extra:
+
+```bash
+# Plain metadynamics: sum PLUMED HILLS into a bias surface.
+pdb-md fes metad --hills HILLS --out fes/ --temp 310
+
+# Well-tempered metadynamics: also write F = -V·γ/(γ-1).
+pdb-md fes metad --hills HILLS --out fes/ --temp 310 --bias-factor 20
+
+# Reweight a biased COLVAR into a free-energy surface (reports ESS).
+pdb-md fes reweight --colvar COLVAR --bias-col bias --out rw/ --temp 310
+
+# Umbrella-sampling WHAM (wraps gmx wham).
+pdb-md fes wham --windows windows/ --out wham/
+```
+
+### Documentation
+
+The full methodology is documented in Chinese in [`docs/msm/`](docs/msm/):
+
+- [`docs/msm/00-methodology.md`](docs/msm/00-methodology.md) — per-stage method, parameters, checks, and CLI/artifacts.
+- [`docs/msm/01-thesis-evidence.md`](docs/msm/01-thesis-evidence.md) — parameter tables and verbatim quotes from six SJTU theses.
+- [`docs/msm/02-reproduce.md`](docs/msm/02-reproduce.md) — complete `msm.yaml` configs and toolchain deviations.
+- [`docs/msm/03-pitfalls.md`](docs/msm/03-pitfalls.md) — sampling, connectivity, lag, GMRQ, C-K, PBC and `max_pairs` pitfalls.
+
+The docs distinguish **what the theses report** from **what this module
+implements**; the module defaults (deeptime, in-repo K-centers, approximate
+GMRQ) are not the thesis toolchain.
+
+### Run directory contract
+
+```
+<run_name>/
+  msm.yaml                  # editable config; relative paths resolve against this file's dir
+  state.json                # stage status, input hashes, artifacts, timing
+  .lock                     # fcntl lock preventing concurrent runs
+  logs/<stage>.log
+  features/                 # <block>.npy, manifest.json, time_meta.json
+  tica/                     # projection.npy, eigenvalues.npy, meta.json
+  cluster/                  # dtrajs.npy, centers.npy, meta.json
+  msm/                      # counts.npy, tpm.npy, eigenvalues.npy, its.csv, state_map.npy
+  validate/                 # its_grid.csv, gmrq.csv, ck.csv, selection.json
+  macro/                    # memberships.npy, coarse_tpm.npy, stationary.npy, meta.json
+  tpt/                      # fluxes.csv, pathways.json, mfpt.npy, meta.json
+  report/                   # report.md, *.png
+```
+
+## 1️⃣1️⃣ End-to-end MD pipeline (`pdb-md md`)
 
 The `md` subcommand turns the manual steps above into one reproducible run:
 `zaff` (Amber topology with the ZAFF bonded zinc model) → `topology`

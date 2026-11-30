@@ -4,4 +4,6 @@ refers/BioStructureHub
 refers/README.md
 CLAUDE.md 
 Auto/
-docs/
+docs/*
+!docs/msm/
+!docs/msm/**
